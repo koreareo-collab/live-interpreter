@@ -9,8 +9,8 @@ const $ = (id) => document.getElementById(id);
 
 // ---------- 설정 ----------
 const DEFAULTS = {
-  lang: 'en', deepgramKey: '', anthropicKey: '', model: 'claude-opus-5-5',
-  source: 'mic', micId: '', diarize: true, autoCalib: true,
+  lang: 'en', deepgramKey: '', anthropicKey: '', model: 'claude-haiku-5-5',
+  source: 'mic', micId: '', diarize: true, autoCalib: false,
   endpointingMs: 600, graceMs: 1200, maxWords: 28,
   tts: 'short', ttsRate: 1.15, speakAcks: true, showReason: false,
   extraGlossary: '', dgExpires: '', anExpires: '',
@@ -28,6 +28,8 @@ const S = loadSettings();
 // 만료일 기록이 없는 기존 키는 오늘부터 30일로 가정 (Console에서 30일로 발급)
 if (S.deepgramKey && !S.dgExpires) S.dgExpires = addDays(30);
 if (S.anthropicKey && !S.anExpires) S.anExpires = addDays(30);
+// v2: 자동 내 목소리 등록은 상대방을 잘못 등록하는 경우가 있어 기본 끔
+if (!S.v2) { S.autoCalib = false; S.v2 = true; }
 saveSettings();
 
 // ---------- 상태 ----------
@@ -50,6 +52,7 @@ let lastSpokenId = 0;
 let finalizeSent = false;
 const speakOrder = [];          // 번역 순서대로 읽기 위한 대기열
 const ready = new Map();        // seq -> 읽을 문장
+const readyDone = new Set();    // 이미 읽기 처리한 seq
 const createdAt = new Map();
 const speaker = new Speaker();
 
@@ -235,6 +238,8 @@ function showMeBanner() {
 // ---------- 음성 출력 순서 관리 ----------
 function queueSpeech(id) { speakOrder.push(id); createdAt.set(id, Date.now()); }
 function markReady(id, text) {
+  if (readyDone.has(id)) return; // 요약을 먼저 읽은 경우 전체 결과로 다시 읽지 않음
+  readyDone.add(id);
   // 순서 대기에서 이미 빠진(늦게 도착한) 번역: 그 뒤 것이 아직 안 읽혔으면 지금 읽는다
   if (!speakOrder.includes(id)) {
     if (text && id > lastSpokenId && Date.now() - createdAt.get(id) < 20000) { speaker.say(text); lastSpokenId = id; }
@@ -283,11 +288,28 @@ async function onSegment(segm) {
   }
 
   try {
-    const r = await translator.translate(segm.text);
+    const t0 = performance.now();
+    let shortAt = 0;
+    const r = await translator.translate(segm.text, {
+      onShort: (s) => {
+        shortAt = performance.now();
+        // 요약이 완성되는 즉시 이어폰으로 (전체 번역은 화면에 이어서 채움)
+        if (S.tts !== 'full') markReady(id, s);
+        if (card.classList.contains('pending')) {
+          card.classList.remove('pending');
+          card.querySelector('.ko').textContent = s;
+        }
+      },
+    });
     addClaudeUsage(S.model, r.usage);
     if (r.skip) { card.remove(); markReady(id, ''); return; }
     fillCard(card, r);
     markReady(id, r.noSpeech ? '' : (S.tts === 'full' ? (r.full || r.short) : (r.short || r.full)));
+    const lat = document.createElement('span');
+    lat.className = 'tag reason';
+    const sec = (t) => ((t - t0) / 1000).toFixed(1);
+    lat.textContent = `요약 ${shortAt ? sec(shortAt) : '-'}초 / 전체 ${sec(performance.now())}초`;
+    card.querySelector('.meta .reason').after(lat);
   } catch (e) {
     card.classList.remove('pending');
     card.classList.add('err');
@@ -395,8 +417,6 @@ async function getAudio() {
       stream = better;
     } catch {}
   }
-  const label = stream.getAudioTracks()[0]?.label || '';
-  if (BT_MIC.test(label)) toast('블루투스 마이크가 선택되었습니다. 음질이 낮을 수 있으니 설정에서 내장 마이크를 골라 주세요.', 5000);
   return stream;
 }
 
@@ -408,6 +428,44 @@ async function pickBuiltInMic() {
     if (!devs.length || !devs[0].label) return null;
     return devs.find((d) => !BT_MIC.test(d.label) && d.deviceId !== 'default' && d.deviceId !== 'communications') || null;
   } catch { return null; }
+}
+
+// ---------- 지금 쓰는 마이크 이름과 소리 크기 표시 ----------
+// 상대방이 말할 때 막대가 움직이면 폰 마이크가 상대방 소리를 잘 듣고 있는 것
+function showMic(stream) {
+  const label = stream.getAudioTracks()[0]?.label || '';
+  const isBt = BT_MIC.test(label);
+  const el = $('micInfo');
+  el.textContent = S.source === 'tab' ? '입력: 회의 탭 소리' : `마이크: ${label || '기본 마이크'}`;
+  el.classList.toggle('bad', isBt);
+  if (isBt) {
+    alertUser('device', 'other', `이어폰 마이크(${label})로 듣고 있습니다. 상대방 말이 잘 안 들어가고 내 말만 번역될 수 있습니다. 설정의 마이크에서 내장 마이크를 골라 주세요.`, { level: 'warn' });
+  }
+}
+
+let meter = null;
+function startMeter(stream) {
+  stopMeter();
+  try {
+    const ac = new AudioContext();
+    const an = ac.createAnalyser();
+    an.fftSize = 512;
+    ac.createMediaStreamSource(stream).connect(an);
+    const data = new Uint8Array(an.fftSize);
+    const timer = setInterval(() => {
+      an.getByteTimeDomainData(data);
+      let peak = 0;
+      for (const v of data) peak = Math.max(peak, Math.abs(v - 128));
+      $('levelBar').style.width = Math.min(100, (peak / 128) * 250) + '%';
+    }, 100);
+    meter = { ac, timer };
+  } catch {}
+}
+function stopMeter() {
+  if (meter) { clearInterval(meter.timer); try { meter.ac.close(); } catch {} meter = null; }
+  $('levelBar').style.width = '0%';
+  $('micInfo').textContent = '';
+  $('micInfo').classList.remove('bad');
 }
 
 async function keepAwake() {
@@ -425,6 +483,7 @@ function resetSession() {
   interim = '';
   speakOrder.length = 0;
   ready.clear();
+  readyDone.clear();
 }
 
 async function start() {
@@ -469,6 +528,9 @@ async function start() {
     return;
   }
 
+  showMic(mediaStream);
+  startMeter(mediaStream);
+
   calibrating = S.source === 'mic' && S.diarize && S.autoCalib;
   if (calibrating) {
     showBanner('내 목소리 등록: 지금 바로 본인이 한 문장 말씀해 주세요 (15초 안). 상대가 먼저 말하면 등록하지 마세요. <button class="btn" id="skipCalib">건너뛰기</button>');
@@ -508,6 +570,7 @@ function stop() {
   sttState = 'stopped';
   flushUsage();
   mediaStream?.getTracks().forEach((t) => t.stop()); mediaStream = null;
+  stopMeter();
   stopDemo?.(); stopDemo = null;
   try { wakeLock?.release(); } catch {}
   wakeLock = null;

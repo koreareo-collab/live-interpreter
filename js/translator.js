@@ -4,6 +4,8 @@ import { BASE_GLOSSARY } from './profiles.js';
 
 // 서버 측 fallback(안전 분류기 거절 시 다른 모델로 재시도)을 지원하는 모델
 const SERVER_FALLBACK = new Set(['claude-opus-5-5', 'claude-sonnet-5-5']);
+// 생각 단계를 끌 수 있는 모델 (effort high 이하에서 허용)
+const NO_THINKING = new Set(['claude-haiku-5-5']);
 
 function buildSystem(profile, extraGlossary) {
   const gl = BASE_GLOSSARY.map(([k, v]) => `- ${k}: ${v}`).join('\n');
@@ -20,7 +22,8 @@ Do this:
 2. Translate into natural Korean business language.
 
 Reply with JSON only, no other text:
-{"skip": false, "src": "<repaired source text>", "short": "<Korean, one short sentence for an earphone, max ~30 characters, the key point only>", "full": "<Korean, complete translation of this segment>", "note": "<Korean, only if needed: uncertain numbers/dates/names, or the real intent when the wording is unclear. Otherwise empty>"}
+{"skip": false, "short": "<Korean, one short sentence for an earphone, max ~30 characters, the key point only>", "full": "<Korean, complete translation of this segment>", "note": "<Korean, only if needed: uncertain numbers/dates/names, or the real intent when the wording is unclear. Otherwise empty>", "src": "<repaired source text>"}
+Write the keys in exactly this order ("short" first, it is read aloud as soon as it is complete).
 
 Rules:
 - If the segment continues the previous one, translate only the new part, but make it read naturally.
@@ -46,7 +49,8 @@ export class Translator {
     if (this.history.length > 8) this.history.shift();
   }
 
-  async translate(text) {
+  // onShort: "short"(이어폰 요약)가 완성되는 순간 호출 (스트리밍으로 전체 응답을 기다리지 않음)
+  async translate(text, { onShort } = {}) {
     const ctx = this.history.slice(-6).map((h) => `- ${h.src}  =>  ${h.ko}`).join('\n') || '(none)';
     const params = {
       model: this.model,
@@ -58,17 +62,32 @@ export class Translator {
       }],
       output_config: { effort: 'low' },
     };
+    // Haiku는 생각 단계를 끌 수 있어 가장 빠름 (Opus 5.5는 끌 수 없어 effort low만)
+    if (NO_THINKING.has(this.model)) params.thinking = { type: 'disabled' };
 
     let res;
+    let shortSent = false;
     for (let attempt = 0; ; attempt++) {
       try {
-        res = SERVER_FALLBACK.has(this.model)
-          ? await this.client.beta.messages.create({ ...params, betas: ['server-side-fallback-2026-07-01'], fallbacks: 'default' })
-          : await this.client.messages.create(params);
+        const stream = SERVER_FALLBACK.has(this.model)
+          ? this.client.beta.messages.stream({ ...params, betas: ['server-side-fallback-2026-07-01'], fallbacks: 'default' })
+          : this.client.messages.stream(params);
+        let acc = '';
+        stream.on('text', (delta) => {
+          acc += delta;
+          if (shortSent || !onShort) return;
+          const m = acc.match(/"short"\s*:\s*"((?:[^"\\]|\\.)*)"/);
+          if (!m) return;
+          shortSent = true;
+          let s = m[1];
+          try { s = JSON.parse('"' + m[1] + '"'); } catch {}
+          if (s) onShort(s);
+        });
+        res = await stream.finalMessage();
         break;
       } catch (err) {
         const e = classifyError(err);
-        if (e.code === 'rate' && attempt === 0) { await new Promise((r) => setTimeout(r, 2000)); continue; }
+        if (e.code === 'rate' && attempt === 0 && !shortSent) { await new Promise((r) => setTimeout(r, 2000)); continue; }
         throw e;
       }
     }

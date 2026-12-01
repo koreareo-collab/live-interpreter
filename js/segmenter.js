@@ -110,6 +110,8 @@ export class Segmenter {
     if (!this.buf.length) return;
     const t = this.text();
     if (this.isComplete(t)) this.flush(reason);
+    // 마침표가 잘 안 붙는 언어(인도네시아어): 짧은 침묵이라도 덜 끝난 말이 아니고 3단어 이상이면 바로 보냄
+    else if (reason === 'pause' && this.profile.trustPause && !this.isDangling(t) && this.buf.length >= 3) this.flush(reason);
     else this.pending = true;
   }
 

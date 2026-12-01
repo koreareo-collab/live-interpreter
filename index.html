@@ -98,6 +98,10 @@
   .dlg-actions { display: flex; gap: 8px; justify-content: flex-end; padding: 12px 16px; border-top: 1px solid var(--line); }
   .btn { border: 1px solid var(--line); background: transparent; color: var(--text); border-radius: 9px; padding: 9px 14px; font-size: 15px; }
   .btn.primary { background: var(--accent); color: var(--accent-text); border-color: var(--accent); }
+  #micInfo { margin-left: auto; max-width: 45vw; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  #micInfo.bad { color: var(--bad); font-weight: 600; }
+  .level { width: 56px; height: 8px; border-radius: 4px; background: var(--line); overflow: hidden; flex: none; }
+  #levelBar { display: block; height: 100%; width: 0; background: var(--ok); transition: width .1s; }
   .row2 { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; }
   .usage { white-space: pre-line; font-size: 14px; background: var(--bg); border: 1px solid var(--line); border-radius: 8px; padding: 9px 10px; }
   #alerts { margin: 0 16px; }
@@ -127,7 +131,7 @@
   <button class="icon-btn" id="settingsBtn" aria-label="설정">설정</button>
 </header>
 
-<div id="status"><span class="dot" id="dot"></span><span id="statusText">대기</span></div>
+<div id="status"><span class="dot" id="dot"></span><span id="statusText">대기</span><span id="micInfo"></span><span class="level" title="마이크 소리 크기"><span id="levelBar"></span></span></div>
 <div id="alerts"></div>
 <div id="banner"></div>
 <div id="live"></div>
@@ -172,7 +176,8 @@
     <div class="row"><label for="micId">마이크</label><select id="micId"><option value="">자동 (내장 마이크 우선)</option></select>
       <small>블루투스 이어폰 마이크는 음질이 떨어지므로 폰/탭 내장 마이크를 권장합니다.</small></div>
     <label class="check"><input type="checkbox" id="diarize"> 화자 구분 (내 목소리 제외)</label>
-    <label class="check"><input type="checkbox" id="autoCalib"> 시작할 때 내 목소리 등록</label>
+    <label class="check"><input type="checkbox" id="autoCalib"> 시작할 때 내 목소리 자동 등록 (권장 안 함)</label>
+    <div class="row"><small>상대가 먼저 말하면 상대가 잘못 등록될 수 있습니다. 대신 내 말이 번역된 카드에서 "이건 내 목소리"를 한 번 누르면 그 뒤로 내 말은 번역하지 않습니다.</small></div>
 
     <h3>끊어내기</h3>
     <div class="row"><label for="endpointingMs">끊김으로 볼 침묵 (ms)</label><input id="endpointingMs" type="number" min="300" max="2000" step="50">

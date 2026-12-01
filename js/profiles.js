@@ -66,6 +66,7 @@ export const PROFILES = {
     label: 'Bahasa Indonesia',
     flag: 'ID',
     deepgram: { model: 'nova-3', language: 'id' },
+    trustPause: true, // 실시간 인식에서 마침표가 자주 빠지므로 짧은 침묵만으로도 문장 끝으로 본다
     dangling: new Set([
       'dan', 'tapi', 'tetapi', 'atau', 'jadi', 'karena', 'karna', 'soalnya', 'yang', 'untuk', 'buat',
       'dengan', 'sama', 'di', 'ke', 'dari', 'kalau', 'kalo', 'kita', 'saya', 'aku', 'kami', 'akan',
