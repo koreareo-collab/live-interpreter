@@ -45,6 +45,8 @@ let sttState = 'idle';
 let dgSecPending = 0;
 let meSpeaking = false;
 let lastResultAt = 0;
+let calibTimer = null;
+let lastSpokenId = 0;
 let finalizeSent = false;
 const speakOrder = [];          // 번역 순서대로 읽기 위한 대기열
 const ready = new Map();        // seq -> 읽을 문장
@@ -106,7 +108,7 @@ function showBanner(html) {
 }
 
 // ---------- 경고 알림 (크레딧 부족, 키 만료, 연결 끊김) ----------
-const SERVICE = { claude: 'Claude (번역)', deepgram: 'Deepgram (음성 인식)' };
+const SERVICE = { claude: 'Claude (번역)', deepgram: 'Deepgram (음성 인식)', device: '기기' };
 const ACTION = {
   credit: { claude: 'platform.claude.com 에서 크레딧을 충전해 주세요.', deepgram: 'console.deepgram.com 에서 크레딧을 충전해 주세요.' },
   auth: { claude: 'platform.claude.com 에서 새 키를 발급해 설정에 넣어 주세요.', deepgram: 'console.deepgram.com 에서 새 키를 발급해 설정에 넣어 주세요.' },
@@ -185,7 +187,7 @@ function newCard(segm, id) {
     <div class="meta"><span>${time}</span><span class="tag reason"></span><span class="sp"></span></div>`;
   card.querySelector('.src').textContent = segm.text;
   card.querySelector('.reason').textContent = REASONS[segm.reason] || segm.reason;
-  if (segm.speaker !== null && segm.speaker !== undefined && S.diarize && S.source === 'mic') {
+  if (segm.speaker !== null && segm.speaker !== undefined && S.diarize && S.source === 'mic' && !stopDemo) {
     const sp = card.querySelector('.sp');
     sp.textContent = `화자 ${segm.speaker}`;
     const btn = document.createElement('button');
@@ -232,19 +234,29 @@ function showMeBanner() {
 
 // ---------- 음성 출력 순서 관리 ----------
 function queueSpeech(id) { speakOrder.push(id); createdAt.set(id, Date.now()); }
-function markReady(id, text) { ready.set(id, text || ''); drainSpeech(); }
+function markReady(id, text) {
+  // 순서 대기에서 이미 빠진(늦게 도착한) 번역: 그 뒤 것이 아직 안 읽혔으면 지금 읽는다
+  if (!speakOrder.includes(id)) {
+    if (text && id > lastSpokenId && Date.now() - createdAt.get(id) < 20000) { speaker.say(text); lastSpokenId = id; }
+    createdAt.delete(id);
+    return;
+  }
+  ready.set(id, text || '');
+  drainSpeech();
+}
 function drainSpeech() {
   const now = Date.now();
   while (speakOrder.length) {
     const id = speakOrder[0];
     if (!ready.has(id)) {
-      if (now - createdAt.get(id) > 7000) { speakOrder.shift(); continue; } // 너무 늦으면 건너뜀
+      if (now - createdAt.get(id) > 12000) { speakOrder.shift(); continue; } // 너무 늦으면 순서에서 뺌 (도착하면 markReady가 처리)
       break;
     }
     speakOrder.shift();
     const text = ready.get(id);
     ready.delete(id);
-    if (text && now - createdAt.get(id) < 15000) speaker.say(text);
+    if (text && now - createdAt.get(id) < 20000) { speaker.say(text); lastSpokenId = id; }
+    createdAt.delete(id);
   }
 }
 
@@ -275,7 +287,7 @@ async function onSegment(segm) {
     addClaudeUsage(S.model, r.usage);
     if (r.skip) { card.remove(); markReady(id, ''); return; }
     fillCard(card, r);
-    markReady(id, S.tts === 'full' ? (r.full || r.short) : (r.short || r.full));
+    markReady(id, r.noSpeech ? '' : (S.tts === 'full' ? (r.full || r.short) : (r.short || r.full)));
   } catch (e) {
     card.classList.remove('pending');
     card.classList.add('err');
@@ -333,7 +345,7 @@ async function onSttStatus(st, msg) {
   sttState = st;
   setStatus(st);
   if (st === 'reconnecting') {
-    toast('음성 인식 연결이 끊겨 다시 연결 중입니다', 3000);
+    toast('음성 인식 연결이 끊겨 다시 연결 중입니다 (끊긴 동안 들은 말은 재연결 후 처리)', 3000);
   } else if (st === 'failed') {
     // 원인 확인 (크레딧 / 키 / 인터넷)
     const h = await checkDeepgram(S.deepgramKey);
@@ -367,19 +379,35 @@ async function getAudio() {
     return new MediaStream(tracks);
   }
   const base = { echoCancellation: true, noiseSuppression: true, autoGainControl: true, channelCount: 1 };
-  let deviceId = S.micId;
-  if (!deviceId) deviceId = await pickBuiltInMic();
-  return navigator.mediaDevices.getUserMedia({ audio: deviceId ? { ...base, deviceId: { exact: deviceId } } : base });
+  if (S.micId) {
+    try { return await navigator.mediaDevices.getUserMedia({ audio: { ...base, deviceId: { exact: S.micId } } }); }
+    catch { toast('선택한 마이크를 찾지 못해 자동으로 고릅니다', 3000); }
+  }
+  // 자동: 먼저 기본 마이크로 권한을 받은 뒤(장치 이름은 권한 후에만 보임),
+  // 블루투스 이어폰 마이크가 잡혔으면 내장 마이크로 바꾼다.
+  let stream = await navigator.mediaDevices.getUserMedia({ audio: base });
+  const current = stream.getAudioTracks()[0]?.label || '';
+  const builtIn = await pickBuiltInMic();
+  if (builtIn && (BT_MIC.test(current) || !current)) {
+    try {
+      const better = await navigator.mediaDevices.getUserMedia({ audio: { ...base, deviceId: { exact: builtIn.deviceId } } });
+      stream.getTracks().forEach((t) => t.stop());
+      stream = better;
+    } catch {}
+  }
+  const label = stream.getAudioTracks()[0]?.label || '';
+  if (BT_MIC.test(label)) toast('블루투스 마이크가 선택되었습니다. 음질이 낮을 수 있으니 설정에서 내장 마이크를 골라 주세요.', 5000);
+  return stream;
 }
+
+const BT_MIC = /bluetooth|headset|hands-?free|buds|airpods|\bbt\b|sco/i;
 
 async function pickBuiltInMic() {
   try {
     const devs = (await navigator.mediaDevices.enumerateDevices()).filter((d) => d.kind === 'audioinput');
-    if (!devs.length || !devs[0].label) return '';
-    const bt = /bluetooth|headset|hands-?free|buds|airpods|bt /i;
-    const builtIn = devs.find((d) => !bt.test(d.label) && d.deviceId !== 'default' && d.deviceId !== 'communications');
-    return builtIn ? builtIn.deviceId : '';
-  } catch { return ''; }
+    if (!devs.length || !devs[0].label) return null;
+    return devs.find((d) => !BT_MIC.test(d.label) && d.deviceId !== 'default' && d.deviceId !== 'communications') || null;
+  } catch { return null; }
 }
 
 async function keepAwake() {
@@ -429,6 +457,9 @@ async function start() {
     else blockTranslator(cl.code, cl.message);
   }
 
+  if (S.tts !== 'off' && !speaker.hasKoreanVoice()) {
+    alertUser('device', 'other', '이 기기에 한국어 음성이 없어 이어폰 안내가 안 나올 수 있습니다. 설정에서 한국어 TTS(Google 또는 Samsung)를 설치해 주세요. 화면 번역은 정상입니다.', { level: 'warn', voice: false });
+  }
   speaker.say(S.lang === 'id' ? '인도네시아어 통역을 시작합니다' : '영어 통역을 시작합니다');
   try {
     mediaStream = await getAudio();
@@ -440,8 +471,12 @@ async function start() {
 
   calibrating = S.source === 'mic' && S.diarize && S.autoCalib;
   if (calibrating) {
-    showBanner('내 목소리 등록: 본인이 한 문장 말씀해 주세요. 혼자 시험하거나 영상으로 시험할 때는 건너뛰기를 누르세요. <button class="btn" id="skipCalib">건너뛰기</button>');
+    showBanner('내 목소리 등록: 지금 바로 본인이 한 문장 말씀해 주세요 (15초 안). 상대가 먼저 말하면 등록하지 마세요. <button class="btn" id="skipCalib">건너뛰기</button>');
     $('skipCalib').onclick = () => { calibrating = false; showBanner(''); };
+    clearTimeout(calibTimer);
+    calibTimer = setTimeout(() => {
+      if (calibrating) { calibrating = false; showBanner(''); toast('내 목소리 등록을 건너뛰었습니다 (15초 경과). 카드의 "이건 내 목소리"로 나중에 등록할 수 있습니다.', 4000); }
+    }, 15000);
   }
 
   stt = new DeepgramStream({
@@ -454,6 +489,10 @@ async function start() {
     onResult: handleResult,
     onUtteranceEnd: handleUtteranceEnd,
     onStatus: onSttStatus,
+    onTrackEnded: () => {
+      alertUser('device', 'other', '마이크 입력이 끊겼습니다 (전화, 다른 앱 등). 다시 시작해 주세요.');
+      stop();
+    },
   });
   stt.start(mediaStream);
   running = true;
@@ -465,7 +504,7 @@ async function start() {
 function stop() {
   running = false;
   seg.flush('pause');
-  stt?.stop(); stt = null;
+  if (stt) { stt.onStatus = null; stt.onResult = null; stt.onUtteranceEnd = null; stt.onTrackEnded = null; stt.stop(); stt = null; }
   sttState = 'stopped';
   flushUsage();
   mediaStream?.getTracks().forEach((t) => t.stop()); mediaStream = null;
@@ -473,6 +512,7 @@ function stop() {
   try { wakeLock?.release(); } catch {}
   wakeLock = null;
   calibrating = false;
+  clearTimeout(calibTimer);
   showBanner('');
   interim = '';
   renderLive();
@@ -539,7 +579,16 @@ function renderUsage() {
 $('saveSettings').onclick = () => {
   const oldDg = S.deepgramKey, oldAn = S.anthropicKey;
   const oldDgExp = S.dgExpires, oldAnExp = S.anExpires;
-  for (const f of FIELDS) S[f] = $(f).value.trim ? $(f).value.trim() : $(f).value;
+  for (const f of FIELDS) {
+    const el = $(f);
+    let v = el.value.trim ? el.value.trim() : el.value;
+    if (el.type === 'number') {
+      const n = Number(v);
+      if (v === '' || !Number.isFinite(n)) v = DEFAULTS[f];
+      else v = Math.min(Number(el.max) || Infinity, Math.max(Number(el.min) || 0, n));
+    }
+    S[f] = v;
+  }
   // 키를 새로 넣었는데 만료일을 따로 바꾸지 않았으면 오늘부터 30일로 기록
   if (S.deepgramKey && S.deepgramKey !== oldDg && S.dgExpires === oldDgExp) S.dgExpires = addDays(30);
   if (S.anthropicKey && S.anthropicKey !== oldAn && S.anExpires === oldAnExp) S.anExpires = addDays(30);

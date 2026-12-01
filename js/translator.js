@@ -60,12 +60,17 @@ export class Translator {
     };
 
     let res;
-    try {
-      res = SERVER_FALLBACK.has(this.model)
-        ? await this.client.beta.messages.create({ ...params, betas: ['server-side-fallback-2026-07-01'], fallbacks: 'default' })
-        : await this.client.messages.create(params);
-    } catch (err) {
-      throw classifyError(err);
+    for (let attempt = 0; ; attempt++) {
+      try {
+        res = SERVER_FALLBACK.has(this.model)
+          ? await this.client.beta.messages.create({ ...params, betas: ['server-side-fallback-2026-07-01'], fallbacks: 'default' })
+          : await this.client.messages.create(params);
+        break;
+      } catch (err) {
+        const e = classifyError(err);
+        if (e.code === 'rate' && attempt === 0) { await new Promise((r) => setTimeout(r, 2000)); continue; }
+        throw e;
+      }
     }
 
     const usage = { input: res.usage?.input_tokens || 0, output: res.usage?.output_tokens || 0,
@@ -75,7 +80,12 @@ export class Translator {
     }
     const raw = res.content.filter((b) => b.type === 'text').map((b) => b.text).join('');
     const out = parseJson(raw);
-    if (!out) return { skip: false, src: text, short: '', full: raw.trim(), note: '', usage };
+    if (!out) {
+      // 형식이 깨진 경우: JSON 문자열을 읽어 주지 않도록 짧은 안내만
+      const plain = raw.replace(/[{}"\[\]]/g, '').trim();
+      const looksJson = /\b(short|full|src|skip)\s*:/.test(raw);
+      return { skip: false, src: text, short: '', full: looksJson ? '(해석 결과 형식 오류, 원문을 참고하세요)' : plain, note: '', usage, noSpeech: true };
+    }
     if (!out.skip) this.remember(out.src || text, out.full || out.short || '');
     return { ...out, usage };
   }
@@ -104,7 +114,7 @@ function classifyError(err) {
   } else if (err instanceof Anthropic.PermissionDeniedError) {
     code = 'perm'; text = 'Claude 사용 권한 오류 (모델 권한 확인)';
   } else if (err instanceof Anthropic.RateLimitError) {
-    code = 'rate'; text = 'Claude 요청 한도 초과, 잠시 후 다시 시도됩니다';
+    code = 'rate'; text = 'Claude 요청 한도 초과 (이 구간은 번역하지 못함)';
   } else if (err instanceof Anthropic.NotFoundError) {
     code = 'perm'; text = '선택한 Claude 모델을 찾을 수 없습니다 (설정에서 모델 변경)';
   } else if (err instanceof Anthropic.BadRequestError) {

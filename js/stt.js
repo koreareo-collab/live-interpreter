@@ -1,13 +1,16 @@
 // Deepgram 실시간 음성 인식 (브라우저 WebSocket)
 // 오디오는 MediaRecorder(webm/opus) 250ms 단위로 전송한다.
+// 녹음기는 연결이 끊겨도 계속 돌리고, 끊긴 동안의 조각을 모아 두었다가 재연결 후 보낸다 (음성 유실 방지).
 
 export class DeepgramStream {
   constructor({ apiKey, profile, keyterms = [], endpointingMs = 600, utteranceEndMs = 1000, diarize = true,
-    onResult, onUtteranceEnd, onStatus }) {
+    onResult, onUtteranceEnd, onStatus, onTrackEnded }) {
     Object.assign(this, { apiKey, profile, keyterms, endpointingMs, utteranceEndMs, diarize,
-      onResult, onUtteranceEnd, onStatus });
+      onResult, onUtteranceEnd, onStatus, onTrackEnded });
     this.running = false;
     this.retries = 0;
+    this.header = null;     // 첫 조각 (WebM 헤더), 재연결 때 다시 보내야 함
+    this.backlog = [];      // 연결 끊긴 동안 모아 둔 조각
   }
 
   buildUrl() {
@@ -32,7 +35,25 @@ export class DeepgramStream {
   start(mediaStream) {
     this.stream = mediaStream;
     this.running = true;
+    const track = mediaStream.getAudioTracks()[0];
+    if (track) track.onended = () => { if (this.running) this.onTrackEnded?.(); };
+    this.startRecorder();
     this.open();
+  }
+
+  startRecorder() {
+    const mime = MediaRecorder.isTypeSupported('audio/webm;codecs=opus') ? 'audio/webm;codecs=opus' : '';
+    this.rec = new MediaRecorder(this.stream, mime ? { mimeType: mime } : undefined);
+    this.rec.ondataavailable = (e) => {
+      if (!e.data.size) return;
+      if (!this.header) this.header = e.data;
+      if (this.ws?.readyState === WebSocket.OPEN) this.ws.send(e.data);
+      else {
+        this.backlog.push(e.data);
+        if (this.backlog.length > 40) this.backlog.shift(); // 최대 10초
+      }
+    };
+    this.rec.start(250);
   }
 
   open() {
@@ -41,20 +62,20 @@ export class DeepgramStream {
     this.ws = ws;
 
     ws.onopen = () => {
+      if (!this.running || this.ws !== ws) { ws.close(); return; }
+      const reconnect = this.retries > 0;
       this.retries = 0;
       this.onStatus?.('listening');
-      const mime = MediaRecorder.isTypeSupported('audio/webm;codecs=opus') ? 'audio/webm;codecs=opus' : '';
-      this.rec = new MediaRecorder(this.stream, mime ? { mimeType: mime } : undefined);
-      this.rec.ondataavailable = (e) => {
-        if (e.data.size > 0 && ws.readyState === WebSocket.OPEN) ws.send(e.data);
-      };
-      this.rec.start(250);
+      if (reconnect && this.header) ws.send(this.header);
+      for (const chunk of this.backlog) ws.send(chunk);
+      this.backlog = [];
       this.keepAlive = setInterval(() => {
         if (ws.readyState === WebSocket.OPEN) ws.send(JSON.stringify({ type: 'KeepAlive' }));
       }, 8000);
     };
 
     ws.onmessage = (ev) => {
+      if (this.ws !== ws) return;
       let msg;
       try { msg = JSON.parse(ev.data); } catch { return; }
       if (msg.type === 'Results') {
@@ -70,15 +91,16 @@ export class DeepgramStream {
       }
     };
 
-    ws.onerror = () => this.onStatus?.('error');
+    ws.onerror = () => { if (this.ws === ws) this.onStatus?.('error'); };
 
     ws.onclose = (ev) => {
       clearInterval(this.keepAlive);
-      try { if (this.rec && this.rec.state !== 'inactive') this.rec.stop(); } catch {}
+      if (this.ws !== ws) return;          // 이미 교체된 옛 연결
       if (!this.running) { this.onStatus?.('stopped'); return; }
       // 1008 = 인증 실패 등 정책 위반. 키 문제는 재시도하지 않는다.
       if (ev.code === 1008 || this.retries >= 5) {
         this.running = false;
+        this.stopRecorder();
         this.onStatus?.('failed', `Deepgram 연결 종료 (code ${ev.code}${ev.reason ? ', ' + ev.reason : ''})`);
         return;
       }
@@ -93,15 +115,19 @@ export class DeepgramStream {
     if (this.ws?.readyState === WebSocket.OPEN) this.ws.send(JSON.stringify({ type: 'Finalize' }));
   }
 
+  stopRecorder() {
+    try { if (this.rec && this.rec.state !== 'inactive') this.rec.stop(); } catch {}
+  }
+
   stop() {
     this.running = false;
     clearInterval(this.keepAlive);
-    try { if (this.rec && this.rec.state !== 'inactive') this.rec.stop(); } catch {}
+    this.stopRecorder();
+    const ws = this.ws;
+    this.ws = null;
     try {
-      if (this.ws?.readyState === WebSocket.OPEN) {
-        this.ws.send(JSON.stringify({ type: 'CloseStream' }));
-        this.ws.close();
-      }
+      if (ws?.readyState === WebSocket.OPEN) ws.send(JSON.stringify({ type: 'CloseStream' }));
+      ws?.close();
     } catch {}
   }
 }
