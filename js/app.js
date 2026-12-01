@@ -553,3 +553,8 @@ $('startBtn').onclick = () => (running ? stop() : start());
 renderToggles();
 setStatus('idle');
 checkExpiry();
+
+// 홈 화면 앱 설치 지원
+if ('serviceWorker' in navigator) {
+  navigator.serviceWorker.register('sw.js').catch(() => {});
+}
