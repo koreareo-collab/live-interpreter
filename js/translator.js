@@ -50,7 +50,8 @@ export class Translator {
   }
 
   // onShort: "short"(이어폰 요약)가 완성되는 순간 호출 (스트리밍으로 전체 응답을 기다리지 않음)
-  async translate(text, { onShort } = {}) {
+  // remember: false 이면 문맥 기록에 남기지 않음 (미리 시작한 번역이 버려질 수 있을 때)
+  async translate(text, { onShort, remember = true } = {}) {
     const ctx = this.history.slice(-6).map((h) => `- ${h.src}  =>  ${h.ko}`).join('\n') || '(none)';
     const params = {
       model: this.model,
@@ -105,7 +106,7 @@ export class Translator {
       const looksJson = /\b(short|full|src|skip)\s*:/.test(raw);
       return { skip: false, src: text, short: '', full: looksJson ? '(해석 결과 형식 오류, 원문을 참고하세요)' : plain, note: '', usage, noSpeech: true };
     }
-    if (!out.skip) this.remember(out.src || text, out.full || out.short || '');
+    if (!out.skip && remember) this.remember(out.src || text, out.full || out.short || '');
     return { ...out, usage };
   }
 

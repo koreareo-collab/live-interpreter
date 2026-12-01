@@ -11,7 +11,7 @@ const $ = (id) => document.getElementById(id);
 const DEFAULTS = {
   lang: 'en', deepgramKey: '', anthropicKey: '', model: 'claude-haiku-5-5',
   source: 'mic', micId: '', diarize: true, autoCalib: false,
-  endpointingMs: 600, graceMs: 1200, maxWords: 28,
+  endpointingMs: 400, graceMs: 1200, maxWords: 28,
   tts: 'short', ttsRate: 1.15, speakAcks: true, showReason: false,
   extraGlossary: '', dgExpires: '', anExpires: '',
 };
@@ -30,6 +30,8 @@ if (S.deepgramKey && !S.dgExpires) S.dgExpires = addDays(30);
 if (S.anthropicKey && !S.anExpires) S.anExpires = addDays(30);
 // v2: 자동 내 목소리 등록은 상대방을 잘못 등록하는 경우가 있어 기본 끔
 if (!S.v2) { S.autoCalib = false; S.v2 = true; }
+// v3: 속도 우선 (사용자 요청). 가장 빠른 Haiku + 침묵 판단 0.4초
+if (!S.v3) { S.model = 'claude-haiku-5-5'; if (+S.endpointingMs === 600) S.endpointingMs = 400; S.v3 = true; }
 saveSettings();
 
 // ---------- 상태 ----------
@@ -265,6 +267,45 @@ function drainSpeech() {
   }
 }
 
+// ---------- 번역 작업 (미리 시작 지원) ----------
+// 말이 끝나는 순간(확정 전) 인식된 글로 번역을 먼저 시작하고,
+// 확정된 덩어리가 같은 글이면 그 작업을 그대로 이어받는다. 다르면 버리고 새로 번역.
+const normText = (t) => t.toLowerCase().replace(/[^\p{L}\p{N}\s]/gu, ' ').replace(/\s+/g, ' ').trim();
+
+function startJob(text, speculative) {
+  const job = { text, norm: normText(text), short: null, shortAt: 0, t0: performance.now(), onShort: null, speculative };
+  job.promise = translator.translate(text, {
+    remember: !speculative,
+    onShort: (s) => { job.short = s; job.shortAt = performance.now(); job.onShort?.(s); },
+  });
+  job.promise.catch(() => {}); // 버려진 작업의 오류는 무시
+  return job;
+}
+
+let spec = null; // 미리 시작한 번역 작업
+
+function maybeSpeculate(now) {
+  if (!translator || !running || stopDemo) return;
+  const cand = [seg.text(), interim].filter(Boolean).join(' ').trim();
+  if (!cand || now - lastResultAt < 250) return;
+  if (spec && spec.norm === normText(cand)) return;
+  const words = cand.split(/\s+/).length;
+  const complete = seg.isComplete(cand) || (PROFILES[S.lang].trustPause && !seg.isDangling(cand) && words >= 3);
+  if (!complete || words < 2) return;
+  spec = startJob(cand, true);
+}
+
+function takeJob(text) {
+  if (spec && spec.norm === normText(text)) {
+    const job = spec;
+    spec = null;
+    job.adopted = true;
+    job.promise.then((r) => { if (!r.skip) translator.remember(r.src || text, r.full || r.short || ''); }).catch(() => {});
+    return job;
+  }
+  return startJob(text, false);
+}
+
 // ---------- 덩어리 처리 ----------
 async function onSegment(segm) {
   if (segm.kind === 'filler') return;
@@ -289,26 +330,28 @@ async function onSegment(segm) {
 
   try {
     const t0 = performance.now();
+    const job = takeJob(segm.text);
     let shortAt = 0;
-    const r = await translator.translate(segm.text, {
-      onShort: (s) => {
-        shortAt = performance.now();
-        // 요약이 완성되는 즉시 이어폰으로 (전체 번역은 화면에 이어서 채움)
-        if (S.tts !== 'full') markReady(id, s);
-        if (card.classList.contains('pending')) {
-          card.classList.remove('pending');
-          card.querySelector('.ko').textContent = s;
-        }
-      },
-    });
+    const onShort = (s) => {
+      shortAt = performance.now();
+      // 요약이 완성되는 즉시 이어폰으로 (전체 번역은 화면에 이어서 채움)
+      if (S.tts !== 'full') markReady(id, s);
+      if (card.classList.contains('pending')) {
+        card.classList.remove('pending');
+        card.querySelector('.ko').textContent = s;
+      }
+    };
+    if (job.short) onShort(job.short); else job.onShort = onShort;
+    const r = await job.promise;
     addClaudeUsage(S.model, r.usage);
+    if (job.speculative) card.dataset.early = '1';
     if (r.skip) { card.remove(); markReady(id, ''); return; }
     fillCard(card, r);
     markReady(id, r.noSpeech ? '' : (S.tts === 'full' ? (r.full || r.short) : (r.short || r.full)));
     const lat = document.createElement('span');
     lat.className = 'tag reason';
     const sec = (t) => ((t - t0) / 1000).toFixed(1);
-    lat.textContent = `요약 ${shortAt ? sec(shortAt) : '-'}초 / 전체 ${sec(performance.now())}초`;
+    lat.textContent = `요약 ${shortAt ? Math.max(0, (shortAt - t0) / 1000).toFixed(1) : '-'}초 / 전체 ${sec(performance.now())}초${job.speculative ? ' (미리 번역)' : ''}`;
     card.querySelector('.meta .reason').after(lat);
   } catch (e) {
     card.classList.remove('pending');
@@ -350,6 +393,7 @@ setInterval(() => {
     stt.finalize();
     finalizeSent = true;
   }
+  maybeSpeculate(now);
   seg.tick(now);
   drainSpeech();
   if (running) renderLive();
@@ -484,6 +528,7 @@ function resetSession() {
   speakOrder.length = 0;
   ready.clear();
   readyDone.clear();
+  spec = null;
 }
 
 async function start() {
