@@ -288,38 +288,60 @@ let spec = null; // 미리 시작한 번역 작업
 
 // ---------- 내 목소리 구분 ----------
 let tap = null;                    // 마이크 소리 최근 30초 보관
-const speakerVotes = new Map();    // Deepgram 화자 번호별 판정 기록 (짧은 말 판정용)
+// Deepgram 화자 번호별로 목소리 특징값을 누적 (한 마디보다 여러 마디를 모아야 정확함)
+const speakerVotes = new Map();    // 화자 번호 -> { sum: 누적 특징값, n: 발화 수 }
 
 function voiceActive() {
   return !!(tap && S.voiceFilter && voice.getProfile() && voice.isLoaded() && stt);
 }
 
+// 판정 규칙 (실제 남성 화자 녹음 시험 결과 기준)
+// - 한 마디: 나 0.54~0.65, 가장 비슷한 다른 남성 최대 0.50
+// - 같은 화자 2마디 이상 누적: 나 0.60~0.69, 다른 남성 최대 0.44
+// 1) 같은 화자 번호로 2마디 이상 모였으면 누적 점수로 판단하고, 이번 한 마디가 크게 다르지 않은지만 확인
+// 2) 아직 모이지 않았으면 한 마디 점수로 판단 (짧은 말은 더 엄격하게)
+// 애매하면 번역 (상대방 말을 놓치지 않는 쪽)
 async function checkMine(segm) {
   if (!voiceActive()) return { isMe: false };
   const prof = voice.getProfile();
+  const thr = +S.voiceThr;
   const off = (stt.recStart - tap.startWall) / 1000;
   const dur = segm.start != null && segm.end != null ? segm.end - segm.start : 0;
-  if (dur >= 0.3) {
-    // 짧은 말(1초 미만)은 소리가 적어 판단이 덜 정확하므로 기준을 0.05 더 엄격하게
-    const pcm = tap.slice(segm.start + off - 0.1, segm.end + off + 0.2);
-    if (pcm) {
-      try {
-        const v = voice.voicedOnly(pcm);
-        const e = await voice.embed(v.length >= voice.SR * 0.6 ? v : pcm);
-        if (e) {
-          const sim = voice.cosine(e, prof.emb);
-          const isMe = sim >= +S.voiceThr + (dur < 1 ? 0.05 : 0);
-          const rec = speakerVotes.get(segm.speaker) || { me: 0, other: 0 };
-          if (segm.speaker != null) { isMe ? rec.me++ : rec.other++; speakerVotes.set(segm.speaker, rec); }
-          return { isMe, sim };
-        }
-      } catch {}
+  if (dur < 0.3) return { isMe: false };
+  const pcm = tap.slice(segm.start + off - 0.1, segm.end + off + 0.2);
+  if (!pcm) return { isMe: false };
+  let e;
+  try {
+    const v = voice.voicedOnly(pcm);
+    e = await voice.embed(v.length >= voice.SR * 0.6 ? v : pcm);
+  } catch { return { isMe: false }; }
+  if (!e) return { isMe: false };
+  const sim = voice.cosine(e, prof.emb);
+
+  let cum = null;
+  const spk = segm.speaker;
+  if (spk != null) {
+    const c = speakerVotes.get(spk) || { sum: new Float32Array(e.length), n: 0 };
+    if (dur >= 1) { // 1초 이상인 말만 누적 (짧은 말은 특징값이 흔들림)
+      const w = Math.min(dur, 4);
+      for (let i = 0; i < e.length; i++) c.sum[i] += e[i] * w;
+      c.n += 1;
+      speakerVotes.set(spk, c);
+    }
+    if (c.n >= 2) {
+      const norm = Math.hypot(...c.sum) || 1;
+      cum = voice.cosine(Array.from(c.sum, (x) => x / norm), prof.emb);
     }
   }
-  // 짧은 말(Okay 등): 같은 화자 번호가 앞에서 내 목소리로 여러 번 판정됐으면 내 목소리로 봄
-  const rec = speakerVotes.get(segm.speaker);
-  if (segm.speaker != null && rec && rec.me >= 2 && rec.me > rec.other * 2) return { isMe: true, byVote: true };
-  return { isMe: false };
+
+  let isMe;
+  if (cum !== null) {
+    // 누적상 나: 이번 마디가 아주 다르지 않으면 나 / 누적상 남: 이번 마디가 아주 높을 때만 나
+    isMe = cum >= thr ? sim >= thr - (dur < 1 ? 0.3 : 0.25) : sim >= thr + 0.1;
+  } else {
+    isMe = sim >= thr + (dur < 1.5 ? 0.05 : 0);
+  }
+  return { isMe, sim, cum };
 }
 
 function showMine(card, m) {
@@ -328,7 +350,11 @@ function showMine(card, m) {
   card.querySelector('.ko').textContent = '(내 목소리, 번역 안 함)';
   card.querySelector('.short').textContent = '';
   const n = card.querySelector('.note'); n.hidden = true;
-  addTag(card, m.byVote ? '목소리: 같은 화자' : `목소리 ${m.sim.toFixed(2)}`);
+  addTag(card, voiceTag(m));
+}
+
+function voiceTag(m) {
+  return `목소리 ${m.sim.toFixed(2)}${m.cum != null ? ` (누적 ${m.cum.toFixed(2)})` : ''}`;
 }
 
 function addTag(card, text) {
@@ -371,7 +397,7 @@ async function onSegment(segm) {
   const mineP = checkMine(segm);
   let mine = null;
   mineP.then((m) => {
-    if (!m.isMe) { if (m.sim != null) addTag(card, `목소리 ${m.sim.toFixed(2)}`); return; }
+    if (!m.isMe) { if (m.sim != null) addTag(card, voiceTag(m)); return; }
     mine = m;
     showMine(card, m);
     markReady(id, '');
@@ -797,21 +823,24 @@ const ENROLL_TEXT = [
   'Let me check the shipping schedule and the order status for this week.',
   'The fabric will arrive on Monday, so cutting can start on Tuesday.',
   'Please confirm the quantity and the ex-factory date by tomorrow.',
+  'If the trims are late, we need to discuss a new delivery plan with the buyer.',
+  'Can you send me the updated production plan and the inspection result?',
   '오늘 회의 내용은 정리해서 메일로 보내 드리겠습니다.',
   '수량과 출고일 다시 한번 확인 부탁드립니다.',
+  'Baik, terima kasih. Tolong kirim jadwal produksi yang baru besok pagi.',
 ].join('\n');
 
 async function runEnroll() {
   const dlg = $('enrollDlg');
   $('enrollText').textContent = ENROLL_TEXT;
-  $('enrollMsg').textContent = '폰을 회의 때처럼 테이블에 두고, 평소 목소리로 아래 문장을 천천히 읽어 주세요. 시작을 누르면 25초간 녹음합니다.';
+  $('enrollMsg').textContent = '폰을 회의 때처럼 테이블에 두고, 평소 회의 때 목소리로 아래 문장을 읽어 주세요. 시작을 누르면 40초간 녹음합니다. 조용한 곳에서 할수록 정확합니다.';
   $('enrollGo').disabled = false;
   $('enrollGo').onclick = async () => {
     $('enrollGo').disabled = true;
     try {
       // 모델은 녹음과 동시에 받아 둠 (처음 한 번, 약 30MB)
       const modelP = voice.loadModel((p) => { $('enrollModel').textContent = `목소리 모델 받는 중 ${(p * 100).toFixed(0)}%`; });
-      const pcm = await recordMic(25, (left) => { $('enrollMsg').textContent = `녹음 중... ${left}초 남음. 계속 읽어 주세요.`; });
+      const pcm = await recordMic(40, (left) => { $('enrollMsg').textContent = `녹음 중... ${left}초 남음. 계속 읽어 주세요 (끝까지 읽었으면 처음부터 다시).`; });
       $('enrollMsg').textContent = '목소리 분석 중...';
       await modelP;
       $('enrollModel').textContent = '';
