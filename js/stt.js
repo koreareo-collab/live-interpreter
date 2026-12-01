@@ -50,10 +50,10 @@ export class DeepgramStream {
       if (this.ws?.readyState === WebSocket.OPEN) this.ws.send(e.data);
       else {
         this.backlog.push(e.data);
-        if (this.backlog.length > 40) this.backlog.shift(); // 최대 10초
+        if (this.backlog.length > 100) this.backlog.shift(); // 최대 10초
       }
     };
-    this.rec.start(250);
+    this.rec.start(100); // 0.1초 단위로 보내야 말 끝 판단이 빨라짐
   }
 
   open() {
