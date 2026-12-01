@@ -102,6 +102,9 @@
   #micInfo.bad { color: var(--bad); font-weight: 600; }
   .level { width: 56px; height: 8px; border-radius: 4px; background: var(--line); overflow: hidden; flex: none; }
   #levelBar { display: block; height: 100%; width: 0; background: var(--ok); transition: width .1s; }
+  .btnrow { display: flex; flex-wrap: wrap; gap: 8px; margin-bottom: 10px; }
+  .enroll-text { font-size: 17px; line-height: 1.7; margin: 8px 0; }
+  #enrollMsg { font-size: 14px; color: var(--text); }
   .row2 { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; }
   .usage { white-space: pre-line; font-size: 14px; background: var(--bg); border: 1px solid var(--line); border-radius: 8px; padding: 9px 10px; }
   #alerts { margin: 0 16px; }
@@ -166,6 +169,17 @@
     <div class="row"><label for="model">Claude 모델</label><select id="model"></select>
       <small>Haiku가 가장 빠르고 저렴합니다. 실제 회의로 비교해 보고 고르세요.</small></div>
 
+    <h3>내 목소리 등록 (이 기기에만 저장)</h3>
+    <div class="row"><div id="voiceStatus" class="usage"></div></div>
+    <div class="btnrow">
+      <button type="button" class="btn primary" id="enrollBtn">녹음해서 등록</button>
+      <button type="button" class="btn" id="voiceTestBtn">확인 시험</button>
+      <button type="button" class="btn" id="voiceDelBtn">삭제</button>
+    </div>
+    <label class="check"><input type="checkbox" id="voiceFilter"> 내 목소리는 번역하지 않기</label>
+    <div class="row"><label for="voiceThr">내 목소리 판단 기준 (0.3~0.9)</label><input id="voiceThr" type="number" min="0.3" max="0.9" step="0.05">
+      <small>높일수록 내 목소리로 판단하기 까다로워집니다 (상대방 말을 실수로 빼는 일이 줄어듦). 기본 0.55</small></div>
+
     <h3>소리 입력</h3>
     <div class="row"><label for="source">입력 방식</label>
       <select id="source">
@@ -205,6 +219,19 @@
   <div class="dlg-actions">
     <button class="btn" id="cancelSettings">닫기</button>
     <button class="btn primary" id="saveSettings">저장</button>
+  </div>
+</dialog>
+
+<dialog id="enrollDlg">
+  <div class="dlg">
+    <h2>내 목소리 등록</h2>
+    <div class="row"><small id="enrollMsg"></small></div>
+    <div id="enrollText" class="usage enroll-text"></div>
+    <div class="row"><small id="enrollModel"></small></div>
+  </div>
+  <div class="dlg-actions">
+    <button class="btn" id="enrollClose">닫기</button>
+    <button class="btn primary" id="enrollGo">녹음 시작</button>
   </div>
 </dialog>
 

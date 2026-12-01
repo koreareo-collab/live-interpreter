@@ -22,7 +22,7 @@ Do this:
 2. Translate into natural Korean business language.
 
 Reply with JSON only, no other text:
-{"skip": false, "short": "<Korean, one short sentence for an earphone, max ~30 characters, the key point only>", "full": "<Korean, complete translation of this segment>", "note": "<Korean, only if needed: uncertain numbers/dates/names, or the real intent when the wording is unclear. Otherwise empty>", "src": "<repaired source text>"}
+{"skip": false, "short": "<Korean, very short phrase for an earphone, max ~20 characters, the key point only, keep numbers>", "full": "<Korean, complete translation of this segment>", "note": "<Korean, only if needed: uncertain numbers/dates/names, or the real intent when the wording is unclear. Otherwise empty>", "src": "<repaired source text>"}
 Write the keys in exactly this order ("short" first, it is read aloud as soon as it is complete).
 
 Rules:

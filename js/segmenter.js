@@ -33,6 +33,7 @@ export class Segmenter {
 
   reset() {
     this.buf = [];
+    this.times = [];   // 단어별 녹음 시각 {s, e} (목소리 비교용, 없으면 null)
     this.bufStart = 0;
     this.lastActivity = 0;
     this.pending = false;
@@ -67,6 +68,7 @@ export class Segmenter {
         this.bufSpeaker = sp;
       }
       this.buf.push(w.text);
+      this.times.push({ s: w.start ?? null, e: w.end ?? null });
     }
 
     if (speechFinal) this.decide(now, 'pause');
@@ -128,9 +130,10 @@ export class Segmenter {
     }
     if (cut >= 0) {
       const head = this.buf.slice(0, cut + 1);
-      const rest = this.buf.slice(cut + 1);
-      this.emit(head, 'max');
-      this.buf = rest;
+      const headT = this.times.slice(0, cut + 1);
+      this.buf = this.buf.slice(cut + 1);
+      this.times = this.times.slice(cut + 1);
+      this.emit(head, 'max', headT);
       this.bufStart = now;
     } else {
       this.flush('max');
@@ -140,20 +143,26 @@ export class Segmenter {
   flush(reason) {
     if (!this.buf.length) return;
     const words = this.buf;
+    const times = this.times;
     this.buf = [];
+    this.times = [];
     this.pending = false;
-    this.emit(words, reason);
+    this.emit(words, reason, times);
   }
 
-  emit(words, reason) {
+  emit(words, reason, times = []) {
     const text = words.join(' ').trim();
     if (!text) return;
+    const starts = times.map((t) => t.s).filter((x) => x != null);
+    const ends = times.map((t) => t.e).filter((x) => x != null);
     this.onSegment({
       text,
       reason,
       speaker: this.bufSpeaker,
       kind: classify(text, this.profile),
       complete: this.isComplete(text),
+      start: starts.length ? Math.min(...starts) : null,
+      end: ends.length ? Math.max(...ends) : null,
     });
   }
 }

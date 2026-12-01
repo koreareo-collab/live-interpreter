@@ -4,6 +4,7 @@ import { DeepgramStream } from './stt.js';
 import { Speaker } from './tts.js';
 import { runDemo } from './demo.js';
 import { checkDeepgram, addClaudeUsage, addDeepgramSeconds, usageSummary, daysLeft, addDays } from './health.js';
+import * as voice from './voiceid.js';
 
 const $ = (id) => document.getElementById(id);
 
@@ -12,8 +13,9 @@ const DEFAULTS = {
   lang: 'en', deepgramKey: '', anthropicKey: '', model: 'claude-haiku-5-5',
   source: 'mic', micId: '', diarize: true, autoCalib: false,
   endpointingMs: 400, graceMs: 1200, maxWords: 28,
-  tts: 'short', ttsRate: 1.15, speakAcks: true, showReason: false,
+  tts: 'short', ttsRate: 1.3, speakAcks: true, showReason: false,
   extraGlossary: '', dgExpires: '', anExpires: '',
+  voiceFilter: true, voiceThr: 0.55,
 };
 const STORE = 'live-interpreter-v1';
 
@@ -31,7 +33,7 @@ if (S.anthropicKey && !S.anExpires) S.anExpires = addDays(30);
 // v2: 자동 내 목소리 등록은 상대방을 잘못 등록하는 경우가 있어 기본 끔
 if (!S.v2) { S.autoCalib = false; S.v2 = true; }
 // v3: 속도 우선 (사용자 요청). 가장 빠른 Haiku + 침묵 판단 0.4초
-if (!S.v3) { S.model = 'claude-haiku-5-5'; if (+S.endpointingMs === 600) S.endpointingMs = 400; S.v3 = true; }
+if (!S.v3) { S.model = 'claude-haiku-5-5'; if (+S.endpointingMs === 600) S.endpointingMs = 400; if (+S.ttsRate === 1.15) S.ttsRate = 1.3; S.v3 = true; }
 saveSettings();
 
 // ---------- 상태 ----------
@@ -284,10 +286,60 @@ function startJob(text, speculative) {
 
 let spec = null; // 미리 시작한 번역 작업
 
+// ---------- 내 목소리 구분 ----------
+let tap = null;                    // 마이크 소리 최근 30초 보관
+const speakerVotes = new Map();    // Deepgram 화자 번호별 판정 기록 (짧은 말 판정용)
+
+function voiceActive() {
+  return !!(tap && S.voiceFilter && voice.getProfile() && voice.isLoaded() && stt);
+}
+
+async function checkMine(segm) {
+  if (!voiceActive()) return { isMe: false };
+  const prof = voice.getProfile();
+  const off = (stt.recStart - tap.startWall) / 1000;
+  if (segm.start != null && segm.end != null && segm.end - segm.start >= 0.8) {
+    const pcm = tap.slice(segm.start + off - 0.05, segm.end + off + 0.15);
+    if (pcm) {
+      try {
+        const v = voice.voicedOnly(pcm);
+        const e = await voice.embed(v.length >= voice.SR * 0.6 ? v : pcm);
+        if (e) {
+          const sim = voice.cosine(e, prof.emb);
+          const isMe = sim >= +S.voiceThr;
+          const rec = speakerVotes.get(segm.speaker) || { me: 0, other: 0 };
+          if (segm.speaker != null) { isMe ? rec.me++ : rec.other++; speakerVotes.set(segm.speaker, rec); }
+          return { isMe, sim };
+        }
+      } catch {}
+    }
+  }
+  // 짧은 말(Okay 등): 같은 화자 번호가 앞에서 내 목소리로 여러 번 판정됐으면 내 목소리로 봄
+  const rec = speakerVotes.get(segm.speaker);
+  if (segm.speaker != null && rec && rec.me >= 2 && rec.me > rec.other * 2) return { isMe: true, byVote: true };
+  return { isMe: false };
+}
+
+function showMine(card, m) {
+  card.classList.add('mine');
+  card.classList.remove('pending');
+  card.querySelector('.ko').textContent = '(내 목소리, 번역 안 함)';
+  card.querySelector('.short').textContent = '';
+  const n = card.querySelector('.note'); n.hidden = true;
+  addTag(card, m.byVote ? '목소리: 같은 화자' : `목소리 ${m.sim.toFixed(2)}`);
+}
+
+function addTag(card, text) {
+  const t = document.createElement('span');
+  t.className = 'tag reason';
+  t.textContent = text;
+  card.querySelector('.meta .reason').after(t);
+}
+
 function maybeSpeculate(now) {
   if (!translator || !running || stopDemo) return;
   const cand = [seg.text(), interim].filter(Boolean).join(' ').trim();
-  if (!cand || now - lastResultAt < 250) return;
+  if (!cand || now - lastResultAt < 150) return;
   if (spec && spec.norm === normText(cand)) return;
   const words = cand.split(/\s+/).length;
   const complete = seg.isComplete(cand) || (PROFILES[S.lang].trustPause && !seg.isDangling(cand) && words >= 3);
@@ -313,11 +365,23 @@ async function onSegment(segm) {
   const card = newCard(segm, id);
   queueSpeech(id);
 
+  // 내 목소리인지 먼저 확인 (번역과 동시에 진행, 보통 번역보다 먼저 끝남)
+  const mineP = checkMine(segm);
+  let mine = null;
+  mineP.then((m) => {
+    if (!m.isMe) { if (m.sim != null) addTag(card, `목소리 ${m.sim.toFixed(2)}`); return; }
+    mine = m;
+    showMine(card, m);
+    markReady(id, '');
+  });
+  // 읽기/표시는 목소리 판정이 끝난 뒤에만
+  const say = (text) => mineP.then((m) => { if (!m.isMe) markReady(id, text); });
+
   if (segm.kind === 'ack') {
     const ko = ackKorean(segm.text, PROFILES[S.lang]);
     card.classList.add('ack');
     fillCard(card, { full: ko });
-    markReady(id, S.speakAcks ? ko : '');
+    say(S.speakAcks ? ko : '');
     return;
   }
 
@@ -335,24 +399,25 @@ async function onSegment(segm) {
     const onShort = (s) => {
       shortAt = performance.now();
       // 요약이 완성되는 즉시 이어폰으로 (전체 번역은 화면에 이어서 채움)
-      if (S.tts !== 'full') markReady(id, s);
-      if (card.classList.contains('pending')) {
-        card.classList.remove('pending');
-        card.querySelector('.ko').textContent = s;
-      }
+      if (S.tts !== 'full') say(s);
+      mineP.then((m) => {
+        if (!m.isMe && card.classList.contains('pending')) {
+          card.classList.remove('pending');
+          card.querySelector('.ko').textContent = s;
+        }
+      });
     };
     if (job.short) onShort(job.short); else job.onShort = onShort;
     const r = await job.promise;
     addClaudeUsage(S.model, r.usage);
     if (job.speculative) card.dataset.early = '1';
+    await mineP;
+    if (mine) return; // 내 목소리: 번역 결과는 표시하지 않음
     if (r.skip) { card.remove(); markReady(id, ''); return; }
     fillCard(card, r);
-    markReady(id, r.noSpeech ? '' : (S.tts === 'full' ? (r.full || r.short) : (r.short || r.full)));
-    const lat = document.createElement('span');
-    lat.className = 'tag reason';
+    say(r.noSpeech ? '' : (S.tts === 'full' ? (r.full || r.short) : (r.short || r.full)));
     const sec = (t) => ((t - t0) / 1000).toFixed(1);
-    lat.textContent = `요약 ${shortAt ? Math.max(0, (shortAt - t0) / 1000).toFixed(1) : '-'}초 / 전체 ${sec(performance.now())}초${job.speculative ? ' (미리 번역)' : ''}`;
-    card.querySelector('.meta .reason').after(lat);
+    addTag(card, `요약 ${shortAt ? Math.max(0, (shortAt - t0) / 1000).toFixed(1) : '-'}초 / 전체 ${sec(performance.now())}초${job.speculative ? ' (미리 번역)' : ''}`);
   } catch (e) {
     card.classList.remove('pending');
     card.classList.add('err');
@@ -576,6 +641,15 @@ async function start() {
   startMeter(mediaStream);
   showMic(mediaStream);
 
+  // 내 목소리 구분: 등록되어 있으면 소리 보관을 시작하고 모델을 준비 (준비 전까지는 모두 번역)
+  speakerVotes.clear();
+  if (S.source === 'mic' && S.voiceFilter && voice.getProfile()) {
+    try { tap = new voice.VoiceTap(mediaStream); } catch { tap = null; }
+    voice.loadModel()
+      .then(() => { if (running) $('micInfo').textContent += ' / 내 목소리 제외 켜짐'; })
+      .catch((e) => alertUser('device', 'other', '내 목소리 구분 모델을 불러오지 못해 모든 목소리를 번역합니다: ' + e.message, { level: 'warn', voice: false }));
+  }
+
   calibrating = S.source === 'mic' && S.diarize && S.autoCalib;
   if (calibrating) {
     showBanner('내 목소리 등록: 지금 바로 본인이 한 문장 말씀해 주세요 (15초 안). 상대가 먼저 말하면 등록하지 마세요. <button class="btn" id="skipCalib">건너뛰기</button>');
@@ -615,6 +689,7 @@ function stop() {
   sttState = 'stopped';
   flushUsage();
   mediaStream?.getTracks().forEach((t) => t.stop()); mediaStream = null;
+  tap?.close(); tap = null;
   stopMeter();
   stopDemo?.(); stopDemo = null;
   try { wakeLock?.release(); } catch {}
@@ -648,8 +723,8 @@ async function startDemo() {
 }
 
 // ---------- 설정 화면 ----------
-const FIELDS = ['deepgramKey', 'anthropicKey', 'dgExpires', 'anExpires', 'model','source', 'micId', 'endpointingMs', 'graceMs', 'maxWords', 'ttsRate', 'extraGlossary'];
-const CHECKS = ['diarize', 'autoCalib', 'speakAcks', 'showReason'];
+const FIELDS = ['deepgramKey', 'anthropicKey', 'dgExpires', 'anExpires', 'voiceThr', 'model', 'source', 'micId', 'endpointingMs', 'graceMs', 'maxWords', 'ttsRate', 'extraGlossary'];
+const CHECKS = ['diarize', 'autoCalib', 'speakAcks', 'showReason', 'voiceFilter'];
 
 async function fillMicList() {
   const sel = $('micId');
@@ -673,8 +748,105 @@ function openSettings() {
   for (const c of CHECKS) $(c).checked = !!S[c];
   fillMicList();
   renderUsage();
+  renderVoice();
   $('settings').showModal();
 }
+
+// ---------- 내 목소리 등록 ----------
+function renderVoice() {
+  const p = voice.getProfile();
+  $('voiceStatus').textContent = p
+    ? `등록됨 (${p.date}). 녹음 품질 ${(p.quality * 100).toFixed(0)}점${p.quality < 0.6 ? ' - 낮음, 조용한 곳에서 다시 등록 권장' : ''}`
+    : '등록 안 됨. 등록하면 회의 중 내 목소리는 번역하지 않고 상대방 목소리만 번역합니다.';
+  $('voiceTestBtn').disabled = !p;
+  $('voiceDelBtn').disabled = !p;
+}
+
+async function recordMic(sec, onTick) {
+  if (running) stop();
+  const base = { echoCancellation: true, noiseSuppression: true, autoGainControl: true, channelCount: 1 };
+  let stream;
+  if (S.micId) {
+    try { stream = await navigator.mediaDevices.getUserMedia({ audio: { ...base, deviceId: { exact: S.micId } } }); } catch {}
+  }
+  if (!stream) {
+    stream = await navigator.mediaDevices.getUserMedia({ audio: base });
+    const builtIn = await pickBuiltInMic();
+    if (builtIn && BT_MIC.test(stream.getAudioTracks()[0]?.label || '')) {
+      try {
+        const s2 = await navigator.mediaDevices.getUserMedia({ audio: { ...base, deviceId: { exact: builtIn.deviceId } } });
+        stream.getTracks().forEach((t) => t.stop());
+        stream = s2;
+      } catch {}
+    }
+  }
+  const t = new voice.VoiceTap(stream);
+  try {
+    for (let i = sec; i > 0; i--) { onTick?.(i); await new Promise((r) => setTimeout(r, 1000)); }
+    return t.last(sec);
+  } finally {
+    t.close();
+    stream.getTracks().forEach((x) => x.stop());
+  }
+}
+
+const ENROLL_TEXT = [
+  'Good morning. Thank you for joining the meeting today.',
+  'Let me check the shipping schedule and the order status for this week.',
+  'The fabric will arrive on Monday, so cutting can start on Tuesday.',
+  'Please confirm the quantity and the ex-factory date by tomorrow.',
+  '오늘 회의 내용은 정리해서 메일로 보내 드리겠습니다.',
+  '수량과 출고일 다시 한번 확인 부탁드립니다.',
+].join('\n');
+
+async function runEnroll() {
+  const dlg = $('enrollDlg');
+  $('enrollText').textContent = ENROLL_TEXT;
+  $('enrollMsg').textContent = '폰을 회의 때처럼 테이블에 두고, 평소 목소리로 아래 문장을 천천히 읽어 주세요. 시작을 누르면 25초간 녹음합니다.';
+  $('enrollGo').disabled = false;
+  $('enrollGo').onclick = async () => {
+    $('enrollGo').disabled = true;
+    try {
+      // 모델은 녹음과 동시에 받아 둠 (처음 한 번, 약 30MB)
+      const modelP = voice.loadModel((p) => { $('enrollModel').textContent = `목소리 모델 받는 중 ${(p * 100).toFixed(0)}%`; });
+      const pcm = await recordMic(25, (left) => { $('enrollMsg').textContent = `녹음 중... ${left}초 남음. 계속 읽어 주세요.`; });
+      $('enrollMsg').textContent = '목소리 분석 중...';
+      await modelP;
+      $('enrollModel').textContent = '';
+      const p = await voice.enroll(pcm);
+      $('enrollMsg').textContent = `등록 완료. 녹음 품질 ${(p.quality * 100).toFixed(0)}점${p.quality < 0.6 ? ' (낮음: 조용한 곳에서 다시 등록하면 더 정확해집니다)' : ''}. 아래 "확인 시험"으로 바로 확인할 수 있습니다.`;
+      renderVoice();
+    } catch (e) {
+      $('enrollMsg').textContent = '등록 실패: ' + (e.message || e);
+      $('enrollGo').disabled = false;
+    }
+  };
+  dlg.showModal();
+}
+
+async function runVoiceTest() {
+  const p = voice.getProfile();
+  if (!p) return;
+  $('voiceStatus').textContent = '목소리 모델 준비 중...';
+  try {
+    await voice.loadModel((x) => { $('voiceStatus').textContent = `목소리 모델 받는 중 ${(x * 100).toFixed(0)}%`; });
+    const pcm = await recordMic(4, (left) => { $('voiceStatus').textContent = `확인 시험: ${left}초 동안 아무 말이나 해 보세요`; });
+    const v = voice.voicedOnly(pcm);
+    const e = await voice.embed(v.length >= voice.SR * 0.8 ? v : pcm);
+    if (!e) { $('voiceStatus').textContent = '말소리가 너무 짧습니다. 다시 시험해 주세요.'; return; }
+    const sim = voice.cosine(e, p.emb);
+    $('voiceStatus').textContent = sim >= +S.voiceThr
+      ? `내 목소리로 인식했습니다 (일치 ${sim.toFixed(2)}, 기준 ${(+S.voiceThr).toFixed(2)}). 다른 사람에게 말해 보게 하면 기준보다 낮게 나와야 합니다.`
+      : `내 목소리와 다르게 판단했습니다 (일치 ${sim.toFixed(2)}, 기준 ${(+S.voiceThr).toFixed(2)}). 본인이 말했는데 이렇게 나오면 다시 등록해 주세요.`;
+  } catch (e) {
+    $('voiceStatus').textContent = '시험 실패: ' + (e.message || e);
+  }
+}
+
+$('enrollBtn').onclick = runEnroll;
+$('voiceTestBtn').onclick = runVoiceTest;
+$('voiceDelBtn').onclick = () => { voice.clearProfile(); renderVoice(); toast('등록한 내 목소리를 삭제했습니다.'); };
+$('enrollClose').onclick = () => $('enrollDlg').close();
 
 function renderUsage() {
   const u = usageSummary();

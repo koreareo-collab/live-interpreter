@@ -44,16 +44,32 @@ export class DeepgramStream {
   startRecorder() {
     const mime = MediaRecorder.isTypeSupported('audio/webm;codecs=opus') ? 'audio/webm;codecs=opus' : '';
     this.rec = new MediaRecorder(this.stream, mime ? { mimeType: mime } : undefined);
+    this.recStart = performance.now();
+    this.chunkEnds = [];   // 조각별 끝나는 시각 (녹음 시작 후 초) - 단어 시각을 녹음 시각으로 바꿀 때 사용
+    this.chunkIdx = 0;
     this.rec.ondataavailable = (e) => {
       if (!e.data.size) return;
+      const idx = this.chunkIdx++;
+      this.chunkEnds[idx] = (performance.now() - this.recStart) / 1000;
       if (!this.header) this.header = e.data;
-      if (this.ws?.readyState === WebSocket.OPEN) this.ws.send(e.data);
-      else {
-        this.backlog.push(e.data);
+      if (this.ws?.readyState === WebSocket.OPEN) {
+        if (this.conn && this.conn.firstIdx === null) this.conn.firstIdx = idx;
+        this.ws.send(e.data);
+      } else {
+        this.backlog.push({ data: e.data, idx });
         if (this.backlog.length > 100) this.backlog.shift(); // 최대 10초
       }
     };
     this.rec.start(100); // 0.1초 단위로 보내야 말 끝 판단이 빨라짐
+  }
+
+  // Deepgram 단어 시각(이 연결 기준 초) -> 녹음 시작 후 초
+  toRecSec(t) {
+    const c = this.conn;
+    if (!c || c.firstIdx === null || t == null) return null;
+    if (t < c.headerDur) return null;
+    const base = c.firstIdx > 0 ? (this.chunkEnds[c.firstIdx - 1] || 0) : 0;
+    return base + (t - c.headerDur);
   }
 
   open() {
@@ -66,8 +82,13 @@ export class DeepgramStream {
       const reconnect = this.retries > 0;
       this.retries = 0;
       this.onStatus?.('listening');
-      if (reconnect && this.header) ws.send(this.header);
-      for (const chunk of this.backlog) ws.send(chunk);
+      this.conn = { firstIdx: null, headerDur: 0 };
+      if (reconnect && this.header) {
+        ws.send(this.header);
+        this.conn.headerDur = this.chunkEnds[0] || 0;
+      }
+      if (this.backlog.length) this.conn.firstIdx = this.backlog[0].idx;
+      for (const chunk of this.backlog) ws.send(chunk.data);
       this.backlog = [];
       this.keepAlive = setInterval(() => {
         if (ws.readyState === WebSocket.OPEN) ws.send(JSON.stringify({ type: 'KeepAlive' }));
@@ -84,6 +105,8 @@ export class DeepgramStream {
         const words = (alt.words || []).map((w) => ({
           text: w.punctuated_word || w.word,
           speaker: w.speaker ?? null,
+          start: this.toRecSec(w.start),
+          end: this.toRecSec(w.end),
         }));
         this.onResult?.({ words, transcript: alt.transcript || '', isFinal: !!msg.is_final, speechFinal: !!msg.speech_final });
       } else if (msg.type === 'UtteranceEnd') {
