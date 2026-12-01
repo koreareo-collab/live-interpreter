@@ -86,6 +86,10 @@ export class Segmenter {
     if (this.pending && this.buf.length && now - this.lastActivity >= this.o.graceMs) {
       this.flush('grace');
     }
+    // 안전장치: 끊김 신호가 오지 않아도(완전한 무음 등) 새 말이 없으면 내보낸다
+    if (this.buf.length && now - this.lastActivity >= this.o.graceMs + 600) {
+      this.flush('silence');
+    }
     this.checkMax(now);
   }
 

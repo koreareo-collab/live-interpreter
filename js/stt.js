@@ -88,6 +88,11 @@ export class DeepgramStream {
     };
   }
 
+  // 들은 내용 중 아직 확정되지 않은 부분을 바로 확정해 달라고 요청 (무음이라 끊김 신호가 안 올 때)
+  finalize() {
+    if (this.ws?.readyState === WebSocket.OPEN) this.ws.send(JSON.stringify({ type: 'Finalize' }));
+  }
+
   stop() {
     this.running = false;
     clearInterval(this.keepAlive);

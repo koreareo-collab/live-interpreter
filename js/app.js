@@ -44,6 +44,8 @@ let translatorBlocked = '';     // Claude가 크레딧/키 문제로 중지된 �
 let sttState = 'idle';
 let dgSecPending = 0;
 let meSpeaking = false;
+let lastResultAt = 0;
+let finalizeSent = false;
 const speakOrder = [];          // 번역 순서대로 읽기 위한 대기열
 const ready = new Map();        // seq -> 읽을 문장
 const createdAt = new Map();
@@ -167,7 +169,7 @@ function blockTranslator(code, message) {
 
 const REASONS = {
   pause: '문장 끝 + 침묵', utterance_end: '1초 침묵', grace: '추가 대기 후', max: '길어서 분할',
-  turn: '내 차례', speaker: '화자 변경', demo: '데모',
+  turn: '내 차례', speaker: '화자 변경', demo: '데모', silence: '정적 감지',
 };
 
 function newCard(segm, id) {
@@ -296,6 +298,7 @@ function handleResult({ words, transcript, isFinal, speechFinal }) {
   const others = words.filter((w) => !seg.isMe(w.speaker));
   meSpeaking = words.length > 0 && others.length === 0;
   interim = isFinal ? '' : others.map((w) => w.text).join(' ');
+  if (others.length) { lastResultAt = now; finalizeSent = false; }
   seg.onResult({ words, isFinal, speechFinal }, now);
   renderLive();
 }
@@ -307,7 +310,13 @@ function handleUtteranceEnd() {
 }
 
 setInterval(() => {
-  seg.tick(Date.now());
+  const now = Date.now();
+  // 확정 안 된 말이 남아 있는데 1.2초간 새 결과가 없으면 Deepgram에 확정 요청
+  if (stt && interim && !finalizeSent && now - lastResultAt >= 1200) {
+    stt.finalize();
+    finalizeSent = true;
+  }
+  seg.tick(now);
   drainSpeech();
   if (running) renderLive();
   if (sttState === 'listening') {
