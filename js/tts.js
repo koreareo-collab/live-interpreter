@@ -41,6 +41,18 @@ export class Speaker {
     window.speechSynthesis.speak(u);
   }
 
+  // 경고 안내: 음성 끔 상태여도 읽고, 대기 중인 번역보다 먼저 읽는다
+  alert(text) {
+    if (!this.supported || !text) return;
+    window.speechSynthesis.cancel();
+    this.speaking = false;
+    this.queue = [];
+    const was = this.enabled;
+    this.enabled = true;
+    this.say(text);
+    this.enabled = was;
+  }
+
   stop() {
     this.queue = [];
     if (this.supported) window.speechSynthesis.cancel();

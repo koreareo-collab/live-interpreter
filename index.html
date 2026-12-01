@@ -95,6 +95,18 @@
   .dlg-actions { display: flex; gap: 8px; justify-content: flex-end; padding: 12px 16px; border-top: 1px solid var(--line); }
   .btn { border: 1px solid var(--line); background: transparent; color: var(--text); border-radius: 9px; padding: 9px 14px; font-size: 15px; }
   .btn.primary { background: var(--accent); color: var(--accent-text); border-color: var(--accent); }
+  .row2 { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; }
+  .usage { white-space: pre-line; font-size: 14px; background: var(--bg); border: 1px solid var(--line); border-radius: 8px; padding: 9px 10px; }
+  #alerts { margin: 0 16px; }
+  .alert {
+    display: flex; gap: 10px; align-items: flex-start; justify-content: space-between;
+    padding: 12px 14px; border-radius: 12px; margin-bottom: 8px; font-size: 14px;
+    border: 1px solid var(--bad); background: color-mix(in srgb, var(--bad) 12%, var(--surface));
+  }
+  .alert.warn { border-color: var(--warn); background: color-mix(in srgb, var(--warn) 12%, var(--surface)); }
+  .alert b { display: block; font-size: 15px; margin-bottom: 2px; }
+  .alert .act { color: var(--muted); margin-top: 4px; }
+  .alert .btn { padding: 5px 10px; font-size: 13px; flex: none; }
   #toast {
     position: fixed; left: 50%; bottom: 96px; transform: translateX(-50%); background: var(--text); color: var(--bg);
     padding: 9px 14px; border-radius: 10px; font-size: 14px; opacity: 0; transition: opacity .2s; pointer-events: none; max-width: calc(100vw - 32px);
@@ -113,6 +125,7 @@
 </header>
 
 <div id="status"><span class="dot" id="dot"></span><span id="statusText">대기</span></div>
+<div id="alerts"></div>
 <div id="banner"></div>
 <div id="live"></div>
 
@@ -134,6 +147,15 @@
     <h3>API 키 (이 기기에만 저장됨)</h3>
     <div class="row"><label for="deepgramKey">Deepgram API Key</label><input id="deepgramKey" type="password" autocomplete="off"></div>
     <div class="row"><label for="anthropicKey">Anthropic API Key</label><input id="anthropicKey" type="password" autocomplete="off"></div>
+    <div class="row2">
+      <div class="row"><label for="dgExpires">Deepgram 키 만료일</label><input id="dgExpires" type="date"></div>
+      <div class="row"><label for="anExpires">Anthropic 키 만료일</label><input id="anExpires" type="date"></div>
+    </div>
+    <div class="row"><small>키를 새로 넣으면 30일 뒤로 자동 기록됩니다. 만료 5일 전부터 앱을 열 때 알려 드립니다.</small></div>
+
+    <h3>이번 달 사용량</h3>
+    <div class="row"><div id="usage" class="usage"></div>
+      <small>크레딧이 부족하거나 키가 만료되면 화면 경고, 이어폰 음성 안내, 진동으로 바로 알려 드립니다. 시작 버튼을 누를 때마다 두 서비스 상태를 먼저 확인합니다(요금 없음).</small></div>
     <div class="row"><label for="model">Claude 모델</label><select id="model"></select>
       <small>Haiku가 가장 빠르고 저렴합니다. 실제 회의로 비교해 보고 고르세요.</small></div>
 

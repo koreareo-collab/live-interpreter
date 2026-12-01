@@ -65,18 +65,56 @@ export class Translator {
         ? await this.client.beta.messages.create({ ...params, betas: ['server-side-fallback-2026-07-01'], fallbacks: 'default' })
         : await this.client.messages.create(params);
     } catch (err) {
-      throw new Error(describeError(err));
+      throw classifyError(err);
     }
 
+    const usage = { input: res.usage?.input_tokens || 0, output: res.usage?.output_tokens || 0,
+      cacheRead: res.usage?.cache_read_input_tokens || 0, cacheWrite: res.usage?.cache_creation_input_tokens || 0 };
     if (res.stop_reason === 'refusal') {
-      return { skip: false, src: text, short: '', full: '(이 구간은 해석이 거절되었습니다)', note: '' };
+      return { skip: false, src: text, short: '', full: '(이 구간은 해석이 거절되었습니다)', note: '', usage };
     }
     const raw = res.content.filter((b) => b.type === 'text').map((b) => b.text).join('');
     const out = parseJson(raw);
-    if (!out) return { skip: false, src: text, short: '', full: raw.trim(), note: '' };
+    if (!out) return { skip: false, src: text, short: '', full: raw.trim(), note: '', usage };
     if (!out.skip) this.remember(out.src || text, out.full || out.short || '');
-    return out;
+    return { ...out, usage };
   }
+
+  // 시작 전 점검: 키가 유효하고 모델을 쓸 수 있는지 (토큰 사용 없음, 무료)
+  async check() {
+    try {
+      await this.client.models.retrieve(this.model);
+      return { ok: true };
+    } catch (err) {
+      const e = classifyError(err);
+      return { ok: false, code: e.code, message: e.message };
+    }
+  }
+}
+
+// 오류를 알림 종류(code)로 분류: credit(크레딧 부족) / auth(키 만료, 오류) / perm / rate / network / other
+function classifyError(err) {
+  const msg = String(err?.message || err);
+  let code = 'other';
+  let text = msg;
+  if (err instanceof Anthropic.AuthenticationError) {
+    code = 'auth'; text = 'Claude 키가 만료되었거나 올바르지 않습니다';
+  } else if (/credit balance|billing|purchase credits/i.test(msg)) {
+    code = 'credit'; text = 'Claude 크레딧이 부족합니다';
+  } else if (err instanceof Anthropic.PermissionDeniedError) {
+    code = 'perm'; text = 'Claude 사용 권한 오류 (모델 권한 확인)';
+  } else if (err instanceof Anthropic.RateLimitError) {
+    code = 'rate'; text = 'Claude 요청 한도 초과, 잠시 후 다시 시도됩니다';
+  } else if (err instanceof Anthropic.NotFoundError) {
+    code = 'perm'; text = '선택한 Claude 모델을 찾을 수 없습니다 (설정에서 모델 변경)';
+  } else if (err instanceof Anthropic.BadRequestError) {
+    code = 'other'; text = 'Claude 요청 오류: ' + msg.slice(0, 160);
+  } else if (err instanceof Anthropic.APIConnectionError) {
+    code = 'network'; text = '인터넷 연결 오류 (Claude)';
+  } else if (err instanceof Anthropic.APIError) {
+    code = 'other'; text = `Claude 오류 ${err.status ?? ''}`;
+  }
+  return Object.assign(new Error(text), { code });
 }
 
 function parseJson(raw) {
@@ -84,14 +122,4 @@ function parseJson(raw) {
   const b = raw.lastIndexOf('}');
   if (a < 0 || b <= a) return null;
   try { return JSON.parse(raw.slice(a, b + 1)); } catch { return null; }
-}
-
-function describeError(err) {
-  if (err instanceof Anthropic.AuthenticationError) return 'Anthropic API 키가 올바르지 않습니다';
-  if (err instanceof Anthropic.PermissionDeniedError) return 'Anthropic API 권한 오류 (모델 사용 권한 확인)';
-  if (err instanceof Anthropic.RateLimitError) return 'Anthropic 요청 한도 초과, 잠시 후 다시 시도됩니다';
-  if (err instanceof Anthropic.BadRequestError) return 'Claude 요청 오류: ' + (err.message || '').slice(0, 160);
-  if (err instanceof Anthropic.APIConnectionError) return '인터넷 연결 오류 (Claude)';
-  if (err instanceof Anthropic.APIError) return `Claude 오류 ${err.status ?? ''}`;
-  return String(err?.message || err);
 }

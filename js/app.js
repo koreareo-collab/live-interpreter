@@ -3,6 +3,7 @@ import { PROFILES, MODELS, BASE_GLOSSARY } from './profiles.js';
 import { DeepgramStream } from './stt.js';
 import { Speaker } from './tts.js';
 import { runDemo } from './demo.js';
+import { checkDeepgram, addClaudeUsage, addDeepgramSeconds, usageSummary, daysLeft, addDays } from './health.js';
 
 const $ = (id) => document.getElementById(id);
 
@@ -12,7 +13,7 @@ const DEFAULTS = {
   source: 'mic', micId: '', diarize: true, autoCalib: true,
   endpointingMs: 600, graceMs: 1200, maxWords: 28,
   tts: 'short', ttsRate: 1.15, speakAcks: true, showReason: false,
-  extraGlossary: '',
+  extraGlossary: '', dgExpires: '', anExpires: '',
 };
 const STORE = 'live-interpreter-v1';
 
@@ -24,6 +25,10 @@ function saveSettings() {
   try { localStorage.setItem(STORE, JSON.stringify(S)); } catch {}
 }
 const S = loadSettings();
+// 만료일 기록이 없는 기존 키는 오늘부터 30일로 가정 (Console에서 30일로 발급)
+if (S.deepgramKey && !S.dgExpires) S.dgExpires = addDays(30);
+if (S.anthropicKey && !S.anExpires) S.anExpires = addDays(30);
+saveSettings();
 
 // ---------- 상태 ----------
 let running = false;
@@ -35,6 +40,9 @@ let wakeLock = null;
 let calibrating = false;
 let interim = '';
 let seq = 0;
+let translatorBlocked = '';     // Claude가 크레딧/키 문제로 중지된 이유
+let sttState = 'idle';
+let dgSecPending = 0;
 const speakOrder = [];          // 번역 순서대로 읽기 위한 대기열
 const ready = new Map();        // seq -> 읽을 문장
 const createdAt = new Map();
@@ -88,6 +96,68 @@ function showBanner(html) {
   if (!html) { b.style.display = 'none'; b.innerHTML = ''; return; }
   b.innerHTML = html;
   b.style.display = 'block';
+}
+
+// ---------- 경고 알림 (크레딧 부족, 키 만료, 연결 끊김) ----------
+const SERVICE = { claude: 'Claude (번역)', deepgram: 'Deepgram (음성 인식)' };
+const ACTION = {
+  credit: { claude: 'platform.claude.com 에서 크레딧을 충전해 주세요.', deepgram: 'console.deepgram.com 에서 크레딧을 충전해 주세요.' },
+  auth: { claude: 'platform.claude.com 에서 새 키를 발급해 설정에 넣어 주세요.', deepgram: 'console.deepgram.com 에서 새 키를 발급해 설정에 넣어 주세요.' },
+  expiring: { claude: '만료 전에 새 키를 발급해 설정에 넣어 주세요.', deepgram: '만료 전에 새 키를 발급해 설정에 넣어 주세요.' },
+  network: { claude: '와이파이 또는 모바일 데이터를 확인해 주세요.', deepgram: '와이파이 또는 모바일 데이터를 확인해 주세요.' },
+};
+const VOICE = {
+  credit: { claude: '주의. 번역 크레딧이 부족합니다.', deepgram: '주의. 음성 인식 크레딧이 부족합니다.' },
+  auth: { claude: '주의. 번역 키가 만료되었습니다.', deepgram: '주의. 음성 인식 키가 만료되었습니다.' },
+  network: { claude: '주의. 인터넷 연결이 끊겼습니다.', deepgram: '주의. 인터넷 연결이 끊겼습니다.' },
+};
+const lastAlert = new Map();
+
+function alertUser(service, code, message, { level = 'error', voice = true } = {}) {
+  const key = service + ':' + code;
+  if (Date.now() - (lastAlert.get(key) || 0) < 60000) return; // 같은 경고는 1분에 한 번
+  lastAlert.set(key, Date.now());
+
+  const box = document.createElement('div');
+  box.className = 'alert ' + level;
+  const body = document.createElement('div');
+  const title = document.createElement('b');
+  title.textContent = (level === 'error' ? '확인 필요: ' : '알림: ') + SERVICE[service];
+  const msg = document.createElement('div');
+  msg.textContent = message;
+  body.append(title, msg);
+  const act = ACTION[code]?.[service];
+  if (act) {
+    const a = document.createElement('div');
+    a.className = 'act';
+    a.textContent = act;
+    body.append(a);
+  }
+  const close = document.createElement('button');
+  close.className = 'btn';
+  close.textContent = '닫기';
+  close.onclick = () => box.remove();
+  box.append(body, close);
+  $('alerts').prepend(box);
+
+  if (voice && level === 'error') speaker.alert(VOICE[code]?.[service] || '주의. ' + message);
+  try { navigator.vibrate?.([300, 150, 300]); } catch {}
+}
+
+function checkExpiry() {
+  for (const [service, date, has] of [['claude', S.anExpires, S.anthropicKey], ['deepgram', S.dgExpires, S.deepgramKey]]) {
+    if (!has) continue;
+    const d = daysLeft(date);
+    if (d === null) continue;
+    if (d < 0) alertUser(service, 'auth', `키 만료일(${date})이 지났습니다.`, { voice: false });
+    else if (d <= 5) alertUser(service, 'expiring', `키가 ${d === 0 ? '오늘' : d + '일 후'} 만료됩니다 (${date}).`, { level: 'warn', voice: false });
+  }
+}
+
+function blockTranslator(code, message) {
+  translator = null;
+  translatorBlocked = message;
+  alertUser('claude', code, message + '. 번역을 멈추고 영어 원문만 표시합니다.');
 }
 
 const REASONS = {
@@ -176,13 +246,15 @@ async function onSegment(segm) {
   }
 
   if (!translator) {
-    fillCard(card, { full: '(Anthropic 키가 없어 번역하지 않음)', short: '' });
+    const why = translatorBlocked ? `(번역 중지: ${translatorBlocked})` : '(Anthropic 키가 없어 번역하지 않음)';
+    fillCard(card, { full: why, short: '' });
     markReady(id, '');
     return;
   }
 
   try {
     const r = await translator.translate(segm.text);
+    addClaudeUsage(S.model, r.usage);
     if (r.skip) { card.remove(); markReady(id, ''); return; }
     fillCard(card, r);
     markReady(id, S.tts === 'full' ? (r.full || r.short) : (r.short || r.full));
@@ -191,6 +263,8 @@ async function onSegment(segm) {
     card.classList.add('err');
     card.querySelector('.ko').textContent = e.message;
     markReady(id, '');
+    if (['credit', 'auth', 'perm'].includes(e.code)) blockTranslator(e.code, e.message);
+    else if (e.code === 'network') alertUser('claude', 'network', e.message, { level: 'warn', voice: false });
   }
 }
 
@@ -219,7 +293,29 @@ setInterval(() => {
   seg.tick(Date.now());
   drainSpeech();
   if (running) renderLive();
+  if (sttState === 'listening') {
+    dgSecPending += 0.1;
+    if (dgSecPending >= 10) { addDeepgramSeconds(dgSecPending); dgSecPending = 0; }
+  }
 }, 100);
+
+function flushUsage() {
+  if (dgSecPending > 0) { addDeepgramSeconds(dgSecPending); dgSecPending = 0; }
+}
+
+async function onSttStatus(st, msg) {
+  sttState = st;
+  setStatus(st);
+  if (st === 'reconnecting') {
+    toast('음성 인식 연결이 끊겨 다시 연결 중입니다', 3000);
+  } else if (st === 'failed') {
+    // 원인 확인 (크레딧 / 키 / 인터넷)
+    const h = await checkDeepgram(S.deepgramKey);
+    if (!h.ok) alertUser('deepgram', h.code, h.message);
+    else alertUser('deepgram', 'other', msg || '음성 인식 연결이 끊겼습니다. 다시 시작해 주세요.');
+    stop();
+  }
+}
 
 // ---------- 시작 / 정지 ----------
 function keyterms() {
@@ -284,15 +380,37 @@ async function start() {
     return;
   }
   resetSession();
+  $('startBtn').disabled = true;
+  setStatus('connecting', '키, 크레딧 확인 중');
+
+  // 시작 전 점검: Deepgram(무료 확인) + Claude(모델 조회, 무료)
+  translatorBlocked = '';
+  try { translator = await makeTranslator(); }
+  catch (e) { translator = null; toast('Claude 연결 모듈을 불러오지 못했습니다: ' + e.message, 4000); }
+  const [dg, cl] = await Promise.all([
+    checkDeepgram(S.deepgramKey),
+    translator ? translator.check() : Promise.resolve({ ok: true }),
+  ]);
+  $('startBtn').disabled = false;
+  checkExpiry();
+  if (!dg.ok) {
+    alertUser('deepgram', dg.code, dg.message);
+    setStatus('failed', '시작할 수 없음');
+    return;
+  }
+  if (!cl.ok) {
+    if (cl.code === 'network') alertUser('claude', 'network', cl.message, { level: 'warn', voice: false });
+    else blockTranslator(cl.code, cl.message);
+  }
+
   speaker.say(S.lang === 'id' ? '인도네시아어 통역을 시작합니다' : '영어 통역을 시작합니다');
   try {
     mediaStream = await getAudio();
   } catch (e) {
     toast(e.message || '마이크를 사용할 수 없습니다', 4000);
+    setStatus('idle');
     return;
   }
-  try { translator = await makeTranslator(); }
-  catch (e) { translator = null; toast('Claude 연결 모듈을 불러오지 못했습니다: ' + e.message, 4000); }
 
   calibrating = S.source === 'mic' && S.diarize && S.autoCalib;
   if (calibrating) {
@@ -309,10 +427,7 @@ async function start() {
     diarize: S.source === 'mic' && S.diarize,
     onResult: handleResult,
     onUtteranceEnd: handleUtteranceEnd,
-    onStatus: (st, msg) => {
-      setStatus(st);
-      if (st === 'failed') { toast(msg || 'Deepgram 연결 실패 (키 확인)', 5000); stop(); }
-    },
+    onStatus: onSttStatus,
   });
   stt.start(mediaStream);
   running = true;
@@ -325,6 +440,8 @@ function stop() {
   running = false;
   seg.flush('pause');
   stt?.stop(); stt = null;
+  sttState = 'stopped';
+  flushUsage();
   mediaStream?.getTracks().forEach((t) => t.stop()); mediaStream = null;
   stopDemo?.(); stopDemo = null;
   try { wakeLock?.release(); } catch {}
@@ -357,7 +474,7 @@ async function startDemo() {
 }
 
 // ---------- 설정 화면 ----------
-const FIELDS = ['deepgramKey', 'anthropicKey', 'model', 'source', 'micId', 'endpointingMs', 'graceMs', 'maxWords', 'ttsRate', 'extraGlossary'];
+const FIELDS = ['deepgramKey', 'anthropicKey', 'dgExpires', 'anExpires', 'model','source', 'micId', 'endpointingMs', 'graceMs', 'maxWords', 'ttsRate', 'extraGlossary'];
 const CHECKS = ['diarize', 'autoCalib', 'speakAcks', 'showReason'];
 
 async function fillMicList() {
@@ -381,11 +498,26 @@ function openSettings() {
   for (const f of FIELDS) if (f !== 'micId') $(f).value = S[f];
   for (const c of CHECKS) $(c).checked = !!S[c];
   fillMicList();
+  renderUsage();
   $('settings').showModal();
 }
 
+function renderUsage() {
+  const u = usageSummary();
+  $('usage').textContent =
+    `${u.month} 기준, 이 기기에서 통역기가 사용한 양\n` +
+    `Claude 번역: ${u.claudeCalls}회, 약 $${u.claudeUsd.toFixed(2)}\n` +
+    `Deepgram 음성 인식: ${u.deepgramMin.toFixed(0)}분, 약 $${u.deepgramUsd.toFixed(2)}`;
+}
+
 $('saveSettings').onclick = () => {
+  const oldDg = S.deepgramKey, oldAn = S.anthropicKey;
+  const oldDgExp = S.dgExpires, oldAnExp = S.anExpires;
   for (const f of FIELDS) S[f] = $(f).value.trim ? $(f).value.trim() : $(f).value;
+  // 키를 새로 넣었는데 만료일을 따로 바꾸지 않았으면 오늘부터 30일로 기록
+  if (S.deepgramKey && S.deepgramKey !== oldDg && S.dgExpires === oldDgExp) S.dgExpires = addDays(30);
+  if (S.anthropicKey && S.anthropicKey !== oldAn && S.anExpires === oldAnExp) S.anExpires = addDays(30);
+  if (S.anthropicKey !== oldAn) translatorBlocked = '';
   for (const c of CHECKS) S[c] = $(c).checked;
   saveSettings();
   renderToggles();
@@ -420,3 +552,4 @@ $('startBtn').onclick = () => (running ? stop() : start());
 
 renderToggles();
 setStatus('idle');
+checkExpiry();
