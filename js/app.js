@@ -298,15 +298,17 @@ async function checkMine(segm) {
   if (!voiceActive()) return { isMe: false };
   const prof = voice.getProfile();
   const off = (stt.recStart - tap.startWall) / 1000;
-  if (segm.start != null && segm.end != null && segm.end - segm.start >= 0.8) {
-    const pcm = tap.slice(segm.start + off - 0.05, segm.end + off + 0.15);
+  const dur = segm.start != null && segm.end != null ? segm.end - segm.start : 0;
+  if (dur >= 0.3) {
+    // 짧은 말(1초 미만)은 소리가 적어 판단이 덜 정확하므로 기준을 0.1 더 엄격하게
+    const pcm = tap.slice(segm.start + off - 0.1, segm.end + off + 0.2);
     if (pcm) {
       try {
         const v = voice.voicedOnly(pcm);
         const e = await voice.embed(v.length >= voice.SR * 0.6 ? v : pcm);
         if (e) {
           const sim = voice.cosine(e, prof.emb);
-          const isMe = sim >= +S.voiceThr;
+          const isMe = sim >= +S.voiceThr + (dur < 1 ? 0.1 : 0);
           const rec = speakerVotes.get(segm.speaker) || { me: 0, other: 0 };
           if (segm.speaker != null) { isMe ? rec.me++ : rec.other++; speakerVotes.set(segm.speaker, rec); }
           return { isMe, sim };

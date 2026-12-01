@@ -148,7 +148,7 @@ export function fbank(samples) {
 export async function embed(samples) {
   if (!session) throw new Error('목소리 모델이 아직 준비되지 않았습니다');
   const { feats, frames } = fbank(samples);
-  if (frames < 50) return null; // 0.5초 미만은 비교하지 않음
+  if (frames < 30) return null; // 0.3초 미만은 비교하지 않음
   const input = new ort.Tensor('float32', feats, [1, frames, NMEL]);
   const out = await session.run({ [session.inputNames[0]]: input });
   const v = Array.from(out[session.outputNames[0]].data);
