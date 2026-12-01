@@ -1,0 +1,184 @@
+<!doctype html>
+<html lang="ko">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="theme-color" content="#0f1720">
+<meta name="robots" content="noindex, nofollow">
+<title>Live Interpreter</title>
+<style>
+  :root {
+    --bg: #f4f5f7; --surface: #ffffff; --text: #16202a; --muted: #66727f; --line: #dfe3e8;
+    --accent: #1f6feb; --accent-text: #ffffff; --ok: #1a7f37; --warn: #b35900; --bad: #c62828;
+    --live: #eef4ff; --me: #f1f1f1;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root:not([data-theme="light"]) {
+      --bg: #0f1720; --surface: #17212c; --text: #e8edf2; --muted: #93a1af; --line: #2a3644;
+      --accent: #4c8dff; --accent-text: #0b1118; --ok: #3fb950; --warn: #e3a341; --bad: #ff6b6b;
+      --live: #13243a; --me: #1b232c;
+    }
+  }
+  :root[data-theme="dark"] {
+    --bg: #0f1720; --surface: #17212c; --text: #e8edf2; --muted: #93a1af; --line: #2a3644;
+    --accent: #4c8dff; --accent-text: #0b1118; --ok: #3fb950; --warn: #e3a341; --bad: #ff6b6b;
+    --live: #13243a; --me: #1b232c;
+  }
+  * { box-sizing: border-box; }
+  html, body { margin: 0; height: 100%; }
+  body {
+    background: var(--bg); color: var(--text);
+    font: 16px/1.45 system-ui, -apple-system, "Segoe UI", "Noto Sans KR", sans-serif;
+    display: flex; flex-direction: column; min-height: 100dvh;
+  }
+  header {
+    display: flex; align-items: center; gap: 10px; padding: 10px 16px;
+    background: var(--surface); border-bottom: 1px solid var(--line); position: sticky; top: 0; z-index: 5;
+  }
+  header h1 { font-size: 17px; margin: 0; flex: 1; font-weight: 650; }
+  .seg { display: inline-flex; border: 1px solid var(--line); border-radius: 9px; overflow: hidden; }
+  .seg button { border: 0; background: transparent; color: var(--text); padding: 7px 12px; font-weight: 600; font-size: 14px; }
+  .seg button.on { background: var(--accent); color: var(--accent-text); }
+  .icon-btn { border: 1px solid var(--line); background: transparent; color: var(--text); border-radius: 9px; padding: 6px 10px; font-size: 15px; }
+  #status { display: flex; align-items: center; gap: 8px; padding: 6px 16px; font-size: 13px; color: var(--muted); }
+  .dot { width: 9px; height: 9px; border-radius: 50%; background: var(--muted); flex: none; }
+  .dot.listening { background: var(--ok); }
+  .dot.connecting, .dot.reconnecting { background: var(--warn); }
+  .dot.failed, .dot.error { background: var(--bad); }
+  #banner { margin: 0 16px 8px; padding: 10px 12px; border-radius: 10px; background: var(--live); font-size: 14px; display: none; }
+  #banner button { margin-left: 8px; }
+  #live {
+    margin: 0 16px 10px; padding: 12px 14px; min-height: 58px; border-radius: 12px; background: var(--live);
+    font-size: 18px; color: var(--text);
+  }
+  #live .interim { color: var(--muted); }
+  #live:empty::before { content: "상대방 말이 여기에 실시간으로 표시됩니다"; color: var(--muted); font-size: 14px; }
+  main { flex: 1; padding: 0 16px 120px; overflow-y: auto; }
+  .card {
+    background: var(--surface); border: 1px solid var(--line); border-radius: 12px; padding: 12px 14px; margin-bottom: 10px;
+  }
+  .card .ko { font-size: 19px; font-weight: 600; }
+  .card .short { font-size: 13px; color: var(--accent); margin-bottom: 4px; }
+  .card .src { font-size: 14px; color: var(--muted); margin-top: 6px; }
+  .card .note { font-size: 14px; color: var(--warn); margin-top: 6px; }
+  .card .meta { display: flex; gap: 8px; align-items: center; font-size: 12px; color: var(--muted); margin-top: 8px; }
+  .card .meta .sp { margin-left: auto; }
+  .card .mebtn { border: 1px solid var(--line); background: transparent; color: var(--muted); border-radius: 7px; font-size: 12px; padding: 2px 8px; }
+  .card.ack .ko { font-size: 16px; font-weight: 500; color: var(--muted); }
+  .card.pending .ko { color: var(--muted); font-weight: 500; }
+  .card.mine { background: var(--me); opacity: .65; }
+  .card.err .ko { color: var(--bad); font-size: 15px; }
+  .tag { border: 1px solid var(--line); border-radius: 6px; padding: 0 6px; }
+  .hide-reason .tag.reason { display: none; }
+  footer {
+    position: fixed; left: 0; right: 0; bottom: 0; padding: 12px 16px calc(12px + env(safe-area-inset-bottom));
+    background: var(--surface); border-top: 1px solid var(--line); display: flex; gap: 10px; align-items: center;
+  }
+  #startBtn {
+    flex: 1; border: 0; border-radius: 12px; padding: 15px; font-size: 18px; font-weight: 700;
+    background: var(--accent); color: var(--accent-text);
+  }
+  #startBtn.stop { background: var(--bad); color: #fff; }
+  dialog { border: 0; border-radius: 14px; padding: 0; width: min(560px, calc(100vw - 24px)); background: var(--surface); color: var(--text); }
+  dialog::backdrop { background: rgba(0,0,0,.45); }
+  .dlg { padding: 16px; max-height: 85dvh; overflow-y: auto; }
+  .dlg h2 { font-size: 17px; margin: 0 0 12px; }
+  .dlg h3 { font-size: 14px; margin: 18px 0 8px; color: var(--muted); }
+  .row { display: grid; gap: 4px; margin-bottom: 10px; }
+  .row label { font-size: 13px; color: var(--muted); }
+  .row input, .row select, .row textarea {
+    width: 100%; padding: 9px 10px; border: 1px solid var(--line); border-radius: 8px; background: var(--bg); color: var(--text); font: inherit; font-size: 15px;
+  }
+  .row textarea { min-height: 80px; }
+  .row small { color: var(--muted); font-size: 12px; }
+  .check { display: flex; gap: 8px; align-items: center; margin-bottom: 8px; font-size: 15px; }
+  .dlg-actions { display: flex; gap: 8px; justify-content: flex-end; padding: 12px 16px; border-top: 1px solid var(--line); }
+  .btn { border: 1px solid var(--line); background: transparent; color: var(--text); border-radius: 9px; padding: 9px 14px; font-size: 15px; }
+  .btn.primary { background: var(--accent); color: var(--accent-text); border-color: var(--accent); }
+  #toast {
+    position: fixed; left: 50%; bottom: 96px; transform: translateX(-50%); background: var(--text); color: var(--bg);
+    padding: 9px 14px; border-radius: 10px; font-size: 14px; opacity: 0; transition: opacity .2s; pointer-events: none; max-width: calc(100vw - 32px);
+  }
+  #toast.show { opacity: .95; }
+</style>
+</head>
+<body class="hide-reason">
+<header>
+  <h1>Live Interpreter</h1>
+  <div class="seg" id="langSeg">
+    <button data-lang="en">EN</button>
+    <button data-lang="id">ID</button>
+  </div>
+  <button class="icon-btn" id="settingsBtn" aria-label="설정">설정</button>
+</header>
+
+<div id="status"><span class="dot" id="dot"></span><span id="statusText">대기</span></div>
+<div id="banner"></div>
+<div id="live"></div>
+
+<main id="cards"></main>
+
+<footer>
+  <div class="seg" id="ttsSeg" title="이어폰 음성">
+    <button data-tts="short">요약</button>
+    <button data-tts="full">전체</button>
+    <button data-tts="off">끔</button>
+  </div>
+  <button id="startBtn">시작</button>
+</footer>
+
+<dialog id="settings">
+  <form method="dialog" class="dlg" id="settingsForm">
+    <h2>설정</h2>
+
+    <h3>API 키 (이 기기에만 저장됨)</h3>
+    <div class="row"><label for="deepgramKey">Deepgram API Key</label><input id="deepgramKey" type="password" autocomplete="off"></div>
+    <div class="row"><label for="anthropicKey">Anthropic API Key</label><input id="anthropicKey" type="password" autocomplete="off"></div>
+    <div class="row"><label for="model">Claude 모델</label><select id="model"></select>
+      <small>Haiku가 가장 빠르고 저렴합니다. 실제 회의로 비교해 보고 고르세요.</small></div>
+
+    <h3>소리 입력</h3>
+    <div class="row"><label for="source">입력 방식</label>
+      <select id="source">
+        <option value="mic">마이크 (대면 회의)</option>
+        <option value="tab">화면/탭 소리 (PC 화상회의)</option>
+      </select>
+      <small>화상회의 모드는 PC Chrome에서 회의 탭을 공유할 때 "탭 오디오 공유"를 켜야 합니다. 내 목소리는 들어가지 않습니다.</small></div>
+    <div class="row"><label for="micId">마이크</label><select id="micId"><option value="">자동 (내장 마이크 우선)</option></select>
+      <small>블루투스 이어폰 마이크는 음질이 떨어지므로 폰/탭 내장 마이크를 권장합니다.</small></div>
+    <label class="check"><input type="checkbox" id="diarize"> 화자 구분 (내 목소리 제외)</label>
+    <label class="check"><input type="checkbox" id="autoCalib"> 시작할 때 내 목소리 등록</label>
+
+    <h3>끊어내기</h3>
+    <div class="row"><label for="endpointingMs">끊김으로 볼 침묵 (ms)</label><input id="endpointingMs" type="number" min="300" max="2000" step="50">
+      <small>짧을수록 빨리 번역되지만 말 중간에 끊길 수 있습니다. 기본 600</small></div>
+    <div class="row"><label for="graceMs">말이 덜 끝났을 때 추가 대기 (ms)</label><input id="graceMs" type="number" min="300" max="4000" step="100">
+      <small>"and", "karena" 같은 말로 멈췄을 때 더 기다리는 시간. 기본 1200</small></div>
+    <div class="row"><label for="maxWords">쉬지 않고 말할 때 강제로 끊는 단어 수</label><input id="maxWords" type="number" min="10" max="80" step="1">
+      <small>기본 28 단어 (또는 12초)</small></div>
+
+    <h3>이어폰 음성</h3>
+    <div class="row"><label for="ttsRate">읽는 속도</label><input id="ttsRate" type="number" min="0.8" max="2" step="0.05"></div>
+    <label class="check"><input type="checkbox" id="speakAcks"> 짧은 대답(yes, okay, iya)도 읽기</label>
+
+    <h3>추가 용어 (한 줄에 하나, "용어: 설명")</h3>
+    <div class="row"><textarea id="extraGlossary" placeholder="Columbia: 바이어&#10;FW27: Fall Winter 2027 시즌"></textarea>
+      <small>사람 이름, 스타일 번호, 업체명을 넣으면 인식률이 올라갑니다.</small></div>
+
+    <h3>기타</h3>
+    <label class="check"><input type="checkbox" id="showReason"> 끊어낸 이유 표시 (조정용)</label>
+    <div class="dlg-actions" style="padding:12px 0 0;border:0">
+      <button type="button" class="btn" id="demoBtn">데모 실행</button>
+      <button type="button" class="btn" id="clearBtn">기록 지우기</button>
+    </div>
+  </form>
+  <div class="dlg-actions">
+    <button class="btn" id="cancelSettings">닫기</button>
+    <button class="btn primary" id="saveSettings">저장</button>
+  </div>
+</dialog>
+
+<div id="toast"></div>
+<script type="module" src="js/app.js"></script>
+</body>
+</html>
