@@ -43,6 +43,7 @@ let seq = 0;
 let translatorBlocked = '';     // Claude가 크레딧/키 문제로 중지된 이유
 let sttState = 'idle';
 let dgSecPending = 0;
+let meSpeaking = false;
 const speakOrder = [];          // 번역 순서대로 읽기 위한 대기열
 const ready = new Map();        // seq -> 읽을 문장
 const createdAt = new Map();
@@ -63,7 +64,8 @@ function toast(msg, ms = 2200) {
 function setStatus(state, text) {
   $('dot').className = 'dot ' + state;
   const labels = {
-    idle: '대기', connecting: '연결 중', listening: '듣는 중', reconnecting: '재연결 중',
+    idle: '대기', connecting: '연결 중', reconnecting: '재연결 중',
+    listening: `듣는 중 (${S.lang === 'id' ? '인도네시아어' : '영어'})`,
     stopped: '정지', failed: '연결 실패', error: '오류', demo: '데모 실행 중',
   };
   $('statusText').textContent = text || labels[state] || state;
@@ -80,7 +82,10 @@ function renderToggles() {
 function renderLive() {
   const final = seg.text();
   const el = $('live');
-  if (!final && !interim) { el.textContent = ''; return; }
+  if (!final && !interim) {
+    el.innerHTML = meSpeaking ? '<span class="interim">(내 목소리 인식 중, 번역하지 않음)</span>' : '';
+    return;
+  }
   el.innerHTML = '';
   if (final) el.append(final + ' ');
   if (interim) {
@@ -205,11 +210,22 @@ function fillCard(card, r) {
 function markMe(spk) {
   seg.setMe(spk);
   calibrating = false;
-  showBanner('');
   for (const c of document.querySelectorAll('.card')) {
     if (c.dataset.speaker === String(spk)) c.classList.add('mine');
   }
-  toast(`화자 ${spk}를 내 목소리로 등록했습니다. 이후 번역하지 않습니다.`);
+  showMeBanner();
+  toast(`화자 ${spk}를 내 목소리로 등록했습니다. 이 목소리는 번역하지 않습니다.`);
+}
+
+// 내 목소리로 등록된 화자가 있으면 항상 화면에 보여주고, 바로 해제할 수 있게 한다
+function showMeBanner() {
+  if (seg.me === null) { showBanner(''); return; }
+  showBanner(`내 목소리로 등록: 화자 ${seg.me} (이 목소리는 번역하지 않음) <button class="btn" id="unsetMe">해제</button>`);
+  $('unsetMe').onclick = () => {
+    seg.setMe(null);
+    showBanner('');
+    toast('내 목소리 등록을 해제했습니다. 모든 목소리를 번역합니다.');
+  };
 }
 
 // ---------- 음성 출력 순서 관리 ----------
@@ -278,6 +294,7 @@ function handleResult({ words, transcript, isFinal, speechFinal }) {
     return;
   }
   const others = words.filter((w) => !seg.isMe(w.speaker));
+  meSpeaking = words.length > 0 && others.length === 0;
   interim = isFinal ? '' : others.map((w) => w.text).join(' ');
   seg.onResult({ words, isFinal, speechFinal }, now);
   renderLive();
@@ -414,7 +431,7 @@ async function start() {
 
   calibrating = S.source === 'mic' && S.diarize && S.autoCalib;
   if (calibrating) {
-    showBanner('내 목소리 등록: 아무 말이나 한 문장 말씀해 주세요. <button class="btn" id="skipCalib">건너뛰기</button>');
+    showBanner('내 목소리 등록: 본인이 한 문장 말씀해 주세요. 혼자 시험하거나 영상으로 시험할 때는 건너뛰기를 누르세요. <button class="btn" id="skipCalib">건너뛰기</button>');
     $('skipCalib').onclick = () => { calibrating = false; showBanner(''); };
   }
 

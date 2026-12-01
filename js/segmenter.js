@@ -73,8 +73,13 @@ export class Segmenter {
     this.checkMax(now);
   }
 
+  // 1초 이상 침묵: 마침표가 없어도(인도네시아어 실시간 인식은 마침표가 자주 빠짐)
+  // "and / karena" 같은 말로 끝난 경우만 빼고 바로 내보낸다.
   onUtteranceEnd(now) {
-    this.decide(now, 'utterance_end');
+    if (!this.buf.length) return;
+    const t = this.text();
+    if (this.isComplete(t) || !this.isDangling(t)) this.flush('utterance_end');
+    else this.pending = true;
   }
 
   tick(now) {
