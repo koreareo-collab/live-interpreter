@@ -445,7 +445,7 @@ function showMic(stream) {
 
 let meter = null;
 function startMeter(stream) {
-  stopMeter();
+  if (meter) { clearInterval(meter.timer); try { meter.ac.close(); } catch {} meter = null; }
   try {
     const ac = new AudioContext();
     const an = ac.createAnalyser();
@@ -528,8 +528,8 @@ async function start() {
     return;
   }
 
-  showMic(mediaStream);
   startMeter(mediaStream);
+  showMic(mediaStream);
 
   calibrating = S.source === 'mic' && S.diarize && S.autoCalib;
   if (calibrating) {
