@@ -69,12 +69,15 @@ export class SpeakerJudge {
     const sOther = this.scoreOther(e);
     let isMe;
     let why;
+    // 기본은 내 목소리 점수가 기준 이상일 것.
+    // 상대방 그룹 정보는 "거르는" 용도로만 쓴다: 기준을 넘었어도 아는 상대방에 더 가까우면 상대방으로.
+    // (처음 등장한 상대방은 그룹이 없어서 비교가 안 되므로, 기준을 낮추는 데는 쓰지 않음)
     if (sOther === null) {
       isMe = sMe >= o.thr + pen;
       why = 'absolute';
     } else {
       const margin = sMe - sOther;
-      isMe = (sMe >= o.low + pen && margin >= o.margin + pen) || sMe >= o.thr + 0.15 + pen;
+      isMe = (sMe >= o.thr - 0.03 + pen && margin >= o.margin) || sMe >= o.thr + 0.12 + pen;
       why = 'relative';
     }
     // 섞임 확인: 나눈 구간 중 하나라도 확실히 상대방이면 번역 (상대 말을 놓치지 않도록)
@@ -92,7 +95,7 @@ export class SpeakerJudge {
   learnAuto(e, res) {
     if (res.isMe && res.sMe >= this.o.thr && (res.sOther === null || res.sMe - res.sOther >= this.o.margin + 0.05)) {
       this.addMe(e);
-    } else if (!res.isMe && res.sMe < this.o.low) {
+    } else if (!res.isMe && res.sMe < this.o.thr - 0.05) {
       this.addOther(e);
     }
   }
