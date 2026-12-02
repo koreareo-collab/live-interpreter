@@ -2,6 +2,9 @@
 // 대기열은 최대 3개. 더 밀리면 오래된 것부터 버린다.
 // 안드로이드 Chrome은 onend가 안 오거나 백그라운드 뒤 멈추는 경우가 있어 감시 타이머와 resume()을 둔다.
 
+// 안드로이드 앱 안에서는 앱의 한국어 음성(TextToSpeech)을 쓴다 (앱 화면에서는 브라우저 음성이 없거나 불안정)
+const app = typeof window !== 'undefined' && window.AndroidAudio ? window.AndroidAudio : null;
+
 export class Speaker {
   constructor() {
     this.rate = 1.15;
@@ -10,11 +13,22 @@ export class Speaker {
     this.speaking = false;
     this.voice = null;
     this.watchdog = null;
-    this.supported = 'speechSynthesis' in window;
-    if (this.supported) {
+    this.seq = 0;
+    this.native = !!app;
+    this.supported = this.native || 'speechSynthesis' in window;
+    if (this.native) {
+      window.__nativeTtsDone = (id) => { if (id === this.curId) this.finish(); };
+    } else if (this.supported) {
       this.pickVoice();
       window.speechSynthesis.onvoiceschanged = () => this.pickVoice();
     }
+  }
+
+  finish() {
+    clearTimeout(this.watchdog);
+    this.speaking = false;
+    this.curId = null;
+    this.pump();
   }
 
   pickVoice() {
@@ -25,6 +39,7 @@ export class Speaker {
 
   hasKoreanVoice() {
     if (!this.supported) return false;
+    if (this.native) { try { return app.ttsReady(); } catch { return false; } }
     this.pickVoice();
     return !!this.voice;
   }
@@ -39,6 +54,16 @@ export class Speaker {
   pump() {
     if (this.speaking || !this.queue.length) return;
     const text = this.queue.shift();
+    if (this.native) {
+      this.curId = 'u' + (++this.seq);
+      this.speaking = true;
+      clearTimeout(this.watchdog);
+      this.watchdog = setTimeout(() => this.finish(), 2000 + 130 * text.length);
+      let ok = false;
+      try { ok = app.speak(text, this.rate, this.curId); } catch {}
+      if (!ok) this.finish();
+      return;
+    }
     const u = new SpeechSynthesisUtterance(text);
     u.lang = 'ko-KR';
     if (this.voice) u.voice = this.voice;
@@ -73,7 +98,9 @@ export class Speaker {
   stop() {
     this.queue = [];
     clearTimeout(this.watchdog);
-    if (this.supported) window.speechSynthesis.cancel();
+    if (this.native) { try { app.stopSpeak(); } catch {} }
+    else if (this.supported) window.speechSynthesis.cancel();
     this.speaking = false;
+    this.curId = null;
   }
 }

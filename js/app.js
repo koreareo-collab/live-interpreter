@@ -6,6 +6,7 @@ import { runDemo } from './demo.js';
 import { checkDeepgram, addClaudeUsage, addDeepgramSeconds, usageSummary, daysLeft, addDays } from './health.js';
 import * as voice from './voiceid.js';
 import { SpeakerJudge } from './speaker.js';
+import * as nat from './native.js';
 
 const $ = (id) => document.getElementById(id);
 
@@ -17,6 +18,9 @@ const DEFAULTS = {
   tts: 'short', ttsRate: 1.3, speakAcks: true, showReason: false,
   extraGlossary: '', dgExpires: '', anExpires: '',
   voiceFilter: true, voiceThr: 0.5,
+  dirFilter: true,     // 앱 전용: 카메라 구멍 쪽 사람만 번역
+  dirMin: 3,           // 방향으로 판단할 최소 크기 차이 (dB)
+  dirSigns: {},        // 녹음 방식별 방향 부호 (카메라 구멍 쪽이 +가 되도록)
 };
 const STORE = 'live-interpreter-v1';
 
@@ -338,23 +342,124 @@ async function halves(pcm) {
 // 2) 언어 (번역 결과와 함께 도착): 한국어는 항상 내 쪽 / 인도네시아어 모드에서 영어는 목소리도 나에 가까우면 내 쪽
 // 애매하면 번역 (상대방 말을 놓치지 않는 쪽)
 async function checkMine(segm, id) {
-  if (!voiceActive()) return { isMe: false };
-  let v;
-  try { v = await segmentVoice(segm); } catch { v = null; }
-  if (!v) return { isMe: false };
-  let res = judge.judge(v.e, v.dur);
-  if (res.isMe && v.dur >= 3) {
-    try { res = judge.judge(v.e, v.dur, await halves(v.pcm)); } catch {}
+  // 1) 방향 (앱에서만): 카메라 구멍 쪽 = 대화 상대, 반대쪽 = 나
+  const d = segmentDirection(segm);
+  // 2) 목소리 (내 목소리 등록 시)
+  let res = null, v = null;
+  if (voiceActive()) {
+    try { v = await segmentVoice(segm); } catch { v = null; }
+    if (v) {
+      res = judge.judge(v.e, v.dur);
+      if (res.isMe && v.dur >= 3) {
+        try { res = judge.judge(v.e, v.dur, await halves(v.pcm)); } catch {}
+      }
+    }
   }
-  judge.learnAuto(v.e, res);
-  cardVoice.set(id, { e: v.e, res, text: segm.text });
-  return { ...res, dur: v.dur };
+  const out = { ...(res || { isMe: false }), dir: d ? d.ild : null, dur: v?.dur };
+
+  // 방향이 확실하면 방향이 우선
+  if (d && Math.abs(d.ild) >= +S.dirMin) {
+    if (d.ild > 0) {
+      // 카메라 구멍 쪽에서 온 말: 상대방
+      out.isMe = false; out.why = 'direction';
+    } else {
+      // 내 쪽에서 온 말: 내 말. 단, 목소리가 확실히 다른 사람이면(옆자리 동료 등) 번역
+      const clearlyOther = res && res.sMe < +S.voiceThr - 0.2;
+      out.isMe = !clearlyOther; out.why = clearlyOther ? 'relative' : 'direction';
+    }
+  }
+  // 방향 부호 자동 점검: 확실한 내 목소리가 어느 쪽에서 오는지 기록
+  if (d && res && Math.abs(d.ild) >= +S.dirMin && res.sMe >= +S.voiceThr + 0.1) noteOrientation(d.ild < 0);
+
+  if (v && res) {
+    judge.learnAuto(v.e, out.isMe === res.isMe ? res : { ...res, isMe: out.isMe });
+    cardVoice.set(id, { e: v.e, res: out, text: segm.text });
+  }
+  return out;
+}
+
+// ---------- 방향 (앱 전용) ----------
+function dirSign() {
+  const src = nat.info?.source;
+  const v = src && S.dirSigns ? S.dirSigns[src] : undefined;
+  return v === 1 || v === -1 ? v : null;
+}
+// 마이크 방향 시험 결과 기준 기본값: UNPROCESSED는 카메라 쪽이 -, 나머지는 +
+function defaultSign() { return nat.info?.source === 'UNPROCESSED' ? -1 : 1; }
+
+function dirActive() {
+  return nat.isNative() && S.dirFilter && S.source !== 'tab' && (nat.info?.channels || 0) >= 2 && running;
+}
+
+// 이 말이 어느 쪽에서 왔는지: + 카메라 구멍 쪽(상대), - 반대쪽(나)
+function segmentDirection(segm) {
+  if (!dirActive() || segm.start == null || segm.end == null || !stt) return null;
+  // 단어 시각(녹음 시작 기준) -> 앱 마이크 기준 (재생 대기 약 0.2초 보정)
+  const off = (stt.recStart - nat.startWall) / 1000 - 0.2;
+  const raw = nat.directionAt(segm.start + off - 0.1, segm.end + off + 0.1);
+  if (!raw) return null;
+  return { ild: raw.ild * (dirSign() ?? defaultSign()), n: raw.n };
+}
+
+// 확실한 내 목소리가 계속 "카메라 구멍 쪽"에서 온다면, 방향 부호가 반대로 맞춰진 것 -> 자동으로 뒤집음
+const orient = [];
+function noteOrientation(mineSideOk) {
+  orient.push(mineSideOk);
+  if (orient.length > 8) orient.shift();
+  const bad = orient.filter((x) => !x).length;
+  if (orient.length >= 5 && bad >= orient.length - 1) {
+    const src = nat.info?.source;
+    if (!src) return;
+    S.dirSigns = { ...(S.dirSigns || {}), [src]: -(dirSign() ?? defaultSign()) };
+    saveSettings();
+    orient.length = 0;
+    alertUser('device', 'other', '내 목소리가 계속 카메라 구멍 쪽에서 들려 방향을 반대로 맞췄습니다. 폰의 카메라 구멍이 상대방을 향하는지 확인해 주세요.', { level: 'warn', voice: false });
+  }
+}
+
+// 화면 표시: 지금 말하는 쪽
+function updateDirInfo() {
+  const el = $('dirInfo');
+  if (!el) return;
+  if (!dirActive()) { el.textContent = ''; return; }
+  const r = nat.recentDirection(0.6);
+  if (!r) { el.textContent = ''; el.className = ''; return; }
+  const o = r.ild * (dirSign() ?? defaultSign());
+  if (o >= +S.dirMin) { el.textContent = '지금: 상대 쪽'; el.className = 'dir-other'; }
+  else if (o <= -S.dirMin) { el.textContent = '지금: 내 쪽'; el.className = 'dir-me'; }
+  else { el.textContent = '지금: 애매'; el.className = ''; }
+}
+setInterval(updateDirInfo, 300);
+
+// 방향 맞추기: 카메라 구멍 쪽에서 4초 말하면, 그 쪽이 +가 되도록 부호를 정함
+async function runDirCalib() {
+  if (!nat.isNative()) { toast('앱에서만 쓸 수 있습니다'); return; }
+  const wasRunning = running;
+  if (!wasRunning) {
+    try { await nat.startNative(); } catch (e) { $('dirStatus').textContent = e.message; return; }
+  }
+  if ((nat.info?.channels || 0) < 2) { $('dirStatus').textContent = '이 기기는 마이크 2개를 따로 받지 못합니다.'; if (!wasRunning) nat.stopNative(); return; }
+  for (let s = 4; s > 0; s--) {
+    $('dirStatus').textContent = `카메라 구멍 쪽에서(폰에서 1m 정도) 계속 말해 주세요... ${s}초`;
+    await new Promise((r) => setTimeout(r, 1000));
+  }
+  const r = nat.recentDirection(4);
+  const src = nat.info?.source;
+  if (!wasRunning) nat.stopNative();
+  if (!r || Math.abs(r.ild) < 1.5) {
+    $('dirStatus').textContent = `방향이 잘 잡히지 않았습니다 (차이 ${r ? r.ild.toFixed(1) : '-'}dB). 조금 더 크게, 카메라 구멍 바로 앞쪽에서 다시 해 주세요.`;
+    return;
+  }
+  S.dirSigns = { ...(S.dirSigns || {}), [src]: r.ild > 0 ? 1 : -1 };
+  saveSettings();
+  $('dirStatus').textContent = `방향 맞추기 완료 (${src}, 차이 ${Math.abs(r.ild).toFixed(1)}dB). 이제 카메라 구멍 쪽에서 오는 말만 번역합니다.`;
 }
 
 function showMine(card, m) {
   card.classList.add('mine');
   card.classList.remove('pending');
-  card.querySelector('.ko').textContent = m.why === 'language' ? `(내 말: ${m.lang === 'ko' ? '한국어' : '영어'}, 번역 안 함)` : '(내 목소리, 번역 안 함)';
+  card.querySelector('.ko').textContent = m.why === 'language' ? `(내 말: ${m.lang === 'ko' ? '한국어' : '영어'}, 번역 안 함)`
+    : m.why === 'direction' ? '(내 쪽에서 온 말, 번역 안 함)' : '(내 목소리, 번역 안 함)';
   card.querySelector('.short').textContent = '';
   const n = card.querySelector('.note'); n.hidden = true;
   addTag(card, voiceTag(m));
@@ -362,9 +467,10 @@ function showMine(card, m) {
 }
 
 function voiceTag(m) {
-  const why = { absolute: '', relative: '', mixed: ' 섞임', button: ' 수정', language: ' 언어' }[m.why] ?? '';
-  if (m.sMe == null) return `판단${why}`;
-  return `나 ${m.sMe.toFixed(2)}${m.sOther != null ? ` / 상대 ${m.sOther.toFixed(2)}` : ''}${why}`;
+  const why = { absolute: '', relative: '', mixed: ' 섞임', button: ' 수정', language: ' 언어', direction: ' 방향' }[m.why] ?? '';
+  const dir = m.dir != null ? `방향 ${m.dir > 0 ? '+' : ''}${m.dir.toFixed(1)}dB` : '';
+  if (m.sMe == null) return [dir, `판단${why}`].filter(Boolean).join(' / ');
+  return [`나 ${m.sMe.toFixed(2)}${m.sOther != null ? ` / 상대 ${m.sOther.toFixed(2)}` : ''}`, dir].filter(Boolean).join(' / ') + why;
 }
 
 function addTag(card, text) {
@@ -428,6 +534,10 @@ function exportLog() {
   if (!data) { toast('저장된 회의 기록이 없습니다.'); return; }
   const d = new Date();
   const p = (x) => String(x).padStart(2, '0');
+  if (nat.isNative()) { // 앱: 카톡, 메일 등으로 보내기
+    try { nat.bridge.share(`통역기 회의 기록 ${d.getFullYear()}${p(d.getMonth() + 1)}${p(d.getDate())}`, data); } catch { toast('보내기를 열 수 없습니다.'); }
+    return;
+  }
   const a = document.createElement('a');
   a.href = URL.createObjectURL(new Blob([data], { type: 'application/json' }));
   a.download = `interpreter_log_${d.getFullYear()}${p(d.getMonth() + 1)}${p(d.getDate())}_${p(d.getHours())}${p(d.getMinutes())}.json`;
@@ -457,9 +567,10 @@ async function onSegment(segm) {
     dur: segm.start != null && segm.end != null ? +(segm.end - segm.start).toFixed(2) : null };
   mineP.then((m) => {
     Object.assign(segLog, { me: m.isMe, sMe: m.sMe != null ? +m.sMe.toFixed(3) : null,
-      sOther: m.sOther != null ? +m.sOther.toFixed(3) : null, why: m.why || null, lang: m.lang || null });
+      sOther: m.sOther != null ? +m.sOther.toFixed(3) : null, dir: m.dir != null ? +m.dir.toFixed(2) : null,
+      why: m.why || null, lang: m.lang || null });
     logEvent(segLog);
-    if (!m.isMe) { if (m.sMe != null) addTag(card, voiceTag(m)); return; }
+    if (!m.isMe) { if (m.sMe != null || m.dir != null) addTag(card, voiceTag(m)); return; }
     mine = m;
     showMine(card, m);
     markReady(id, '');
@@ -589,6 +700,8 @@ async function makeTranslator() {
 }
 
 async function getAudio() {
+  // 안드로이드 앱: 앱이 위, 아래 마이크를 따로 받아 넘겨줌 (방향 구분 가능)
+  if (nat.isNative() && S.source !== 'tab') return nat.startNative();
   if (S.source === 'tab') {
     const s = await navigator.mediaDevices.getDisplayMedia({ video: true, audio: true });
     const tracks = s.getAudioTracks();
@@ -632,6 +745,14 @@ async function pickBuiltInMic() {
 // ---------- 지금 쓰는 마이크 이름과 소리 크기 표시 ----------
 // 상대방이 말할 때 막대가 움직이면 폰 마이크가 상대방 소리를 잘 듣고 있는 것
 function showMic(stream) {
+  if (nat.isNative() && S.source !== 'tab') {
+    const i = nat.info || {};
+    $('micInfo').textContent = `앱 마이크 (${i.source || '?'}, ${i.channels || '?'}채널)` + (dirActive() ? ' / 방향 구분 켜짐' : '');
+    $('micInfo').classList.remove('bad');
+    if ((i.channels || 0) < 2) alertUser('device', 'other', '이 기기에서는 마이크 2개를 따로 받지 못해 방향 구분을 쓸 수 없습니다. 목소리로만 구분합니다.', { level: 'warn', voice: false });
+    else if (S.dirFilter && dirSign() === null) alertUser('device', 'other', '방향 맞추기가 아직 안 되어 있어 기본값으로 동작합니다. 설정 > "방향 맞추기"를 한 번 해 주세요.', { level: 'warn', voice: false });
+    return;
+  }
   const label = stream.getAudioTracks()[0]?.label || '';
   const isBt = BT_MIC.test(label);
   const el = $('micInfo');
@@ -773,6 +894,7 @@ function stop() {
   sttState = 'stopped';
   flushUsage();
   mediaStream?.getTracks().forEach((t) => t.stop()); mediaStream = null;
+  if (nat.isNative()) nat.stopNative();
   tap?.close(); tap = null;
   saveLog();
   stopMeter();
@@ -806,8 +928,8 @@ async function startDemo() {
 }
 
 // ---------- 설정 화면 ----------
-const FIELDS = ['deepgramKey', 'anthropicKey', 'dgExpires', 'anExpires', 'voiceThr', 'model', 'source', 'micId', 'endpointingMs', 'graceMs', 'maxWords', 'ttsRate', 'extraGlossary'];
-const CHECKS = ['diarize', 'speakAcks', 'showReason', 'voiceFilter'];
+const FIELDS = ['deepgramKey', 'anthropicKey', 'dgExpires', 'anExpires', 'voiceThr', 'dirMin', 'model', 'source', 'micId', 'endpointingMs', 'graceMs', 'maxWords', 'ttsRate', 'extraGlossary'];
+const CHECKS = ['diarize', 'speakAcks', 'showReason', 'voiceFilter', 'dirFilter'];
 
 async function fillMicList() {
   const sel = $('micId');
@@ -851,6 +973,18 @@ async function recordMic(sec, onTick) {
   if (running) stop();
   const base = { echoCancellation: true, noiseSuppression: true, autoGainControl: true, channelCount: 1 };
   let stream;
+  if (nat.isNative()) {
+    // 앱: 회의 때와 같은 앱 마이크로 녹음 (같은 조건일수록 정확)
+    stream = await nat.startNative();
+    const t = new voice.VoiceTap(stream);
+    try {
+      for (let i = sec; i > 0; i--) { onTick?.(i); await new Promise((r) => setTimeout(r, 1000)); }
+      return t.last(sec);
+    } finally {
+      t.close();
+      nat.stopNative();
+    }
+  }
   if (S.micId) {
     try { stream = await navigator.mediaDevices.getUserMedia({ audio: { ...base, deviceId: { exact: S.micId } } }); } catch {}
   }
@@ -936,6 +1070,12 @@ $('voiceTestBtn').onclick = runVoiceTest;
 $('voiceDelBtn').onclick = () => { voice.clearProfile(); renderVoice(); toast('등록한 내 목소리를 삭제했습니다.'); };
 $('enrollClose').onclick = () => $('enrollDlg').close();
 $('logBtn').onclick = exportLog;
+$('dirCalibBtn').onclick = runDirCalib;
+// 방향 구분 메뉴는 앱에서만 보임
+if (nat.isNative()) {
+  $('dirSection').hidden = false;
+  $('appGetBox').hidden = true; // 앱 안에서는 "앱 받기" 안내 숨김
+}
 
 function renderUsage() {
   const u = usageSummary();
