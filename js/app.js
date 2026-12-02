@@ -5,6 +5,7 @@ import { Speaker } from './tts.js';
 import { runDemo } from './demo.js';
 import { checkDeepgram, addClaudeUsage, addDeepgramSeconds, usageSummary, daysLeft, addDays } from './health.js';
 import * as voice from './voiceid.js';
+import { SpeakerJudge } from './speaker.js';
 
 const $ = (id) => document.getElementById(id);
 
@@ -15,7 +16,7 @@ const DEFAULTS = {
   endpointingMs: 400, graceMs: 1200, maxWords: 28,
   tts: 'short', ttsRate: 1.3, speakAcks: true, showReason: false,
   extraGlossary: '', dgExpires: '', anExpires: '',
-  voiceFilter: true, voiceThr: 0.55,
+  voiceFilter: true, voiceThr: 0.5,
 };
 const STORE = 'live-interpreter-v1';
 
@@ -33,6 +34,8 @@ if (S.anthropicKey && !S.anExpires) S.anExpires = addDays(30);
 // v2: 자동 내 목소리 등록은 상대방을 잘못 등록하는 경우가 있어 기본 끔
 if (!S.v2) { S.autoCalib = false; S.v2 = true; }
 // v3: 속도 우선 (사용자 요청). 가장 빠른 Haiku + 침묵 판단 0.4초
+// v4: 새 판단 방식(상대 비교)에 맞춘 기준값
+if (!S.v4) { if (+S.voiceThr === 0.55) S.voiceThr = 0.5; S.v4 = true; }
 if (!S.v3) { S.model = 'claude-haiku-5-5'; if (+S.endpointingMs === 600) S.endpointingMs = 400; if (+S.ttsRate === 1.15) S.ttsRate = 1.3; S.v3 = true; }
 saveSettings();
 
@@ -43,7 +46,6 @@ let stt = null;
 let mediaStream = null;
 let translator = null;
 let wakeLock = null;
-let calibrating = false;
 let interim = '';
 let seq = 0;
 let translatorBlocked = '';     // Claude가 크레딧/키 문제로 중지된 이유
@@ -194,18 +196,53 @@ function newCard(segm, id) {
     <div class="meta"><span>${time}</span><span class="tag reason"></span><span class="sp"></span></div>`;
   card.querySelector('.src').textContent = segm.text;
   card.querySelector('.reason').textContent = REASONS[segm.reason] || segm.reason;
-  if (segm.speaker !== null && segm.speaker !== undefined && S.diarize && S.source === 'mic' && !stopDemo) {
-    const sp = card.querySelector('.sp');
-    sp.textContent = `화자 ${segm.speaker}`;
+  // 바로잡기 버튼: 목소리를 "학습"시킨다 (화자 번호로 통째로 빼지 않음)
+  if (S.source === 'mic' && !stopDemo && judge) {
     const btn = document.createElement('button');
     btn.className = 'mebtn';
     btn.textContent = '이건 내 목소리';
-    btn.onclick = () => markMe(segm.speaker);
+    btn.onclick = () => correctCard(id, card, btn);
     card.querySelector('.meta').append(btn);
   }
-  card.dataset.speaker = segm.speaker ?? '';
   $('cards').prepend(card);
   return card;
+}
+
+// 버튼 글자: 내 목소리로 처리된 카드는 "이건 상대방", 아니면 "이건 내 목소리"
+function setCardButton(card) {
+  const b = card.querySelector('.mebtn');
+  if (b) b.textContent = card.classList.contains('mine') ? '이건 상대방 (번역하기)' : '이건 내 목소리';
+}
+
+// 바로잡기
+async function correctCard(id, card, btn) {
+  const data = cardVoice.get(id);
+  if (!data?.e) { toast('이 말은 목소리 정보가 없어 학습할 수 없습니다 (너무 짧음).'); return; }
+  if (!card.classList.contains('mine')) {
+    // 번역됐는데 사실은 내 목소리 -> 내 목소리로 학습 (다음 회의에도 기억)
+    judge.addMe(data.e);
+    voice.addLearned(data.e);
+    readyDone.add(id); // 아직 안 읽었으면 읽지 않음
+    showMine(card, { sMe: data.res?.sMe ?? 0, sOther: data.res?.sOther, why: 'button' });
+    logEvent({ id, type: 'correct_to_me', text: data.text });
+    toast('내 목소리로 학습했습니다. 비슷한 목소리는 이제 번역하지 않습니다.');
+  } else {
+    // 내 목소리로 빠졌는데 사실은 상대방 -> 상대방으로 학습하고 지금 번역
+    judge.correctToOther(data.e);
+    voice.removeLearnedLike(data.e);
+    card.classList.remove('mine');
+    card.classList.add('pending');
+    card.querySelector('.ko').textContent = '해석 중...';
+    logEvent({ id, type: 'correct_to_other', text: data.text });
+    toast('상대방 목소리로 학습했습니다.');
+    if (translator) {
+      try {
+        const r = await translator.translate(data.text);
+        fillCard(card, r);
+      } catch (e) { card.querySelector('.ko').textContent = e.message; card.classList.remove('pending'); }
+    }
+  }
+  setCardButton(card);
 }
 
 function fillCard(card, r) {
@@ -216,27 +253,6 @@ function fillCard(card, r) {
   if (r.src) card.querySelector('.src').textContent = r.src;
   const n = card.querySelector('.note');
   if (r.note) { n.textContent = r.note; n.hidden = false; }
-}
-
-function markMe(spk) {
-  seg.setMe(spk);
-  calibrating = false;
-  for (const c of document.querySelectorAll('.card')) {
-    if (c.dataset.speaker === String(spk)) c.classList.add('mine');
-  }
-  showMeBanner();
-  toast(`화자 ${spk}를 내 목소리로 등록했습니다. 이 목소리는 번역하지 않습니다.`);
-}
-
-// 내 목소리로 등록된 화자가 있으면 항상 화면에 보여주고, 바로 해제할 수 있게 한다
-function showMeBanner() {
-  if (seg.me === null) { showBanner(''); return; }
-  showBanner(`내 목소리로 등록: 화자 ${seg.me} (이 목소리는 번역하지 않음) <button class="btn" id="unsetMe">해제</button>`);
-  $('unsetMe').onclick = () => {
-    seg.setMe(null);
-    showBanner('');
-    toast('내 목소리 등록을 해제했습니다. 모든 목소리를 번역합니다.');
-  };
 }
 
 // ---------- 음성 출력 순서 관리 ----------
@@ -275,10 +291,11 @@ function drainSpeech() {
 const normText = (t) => t.toLowerCase().replace(/[^\p{L}\p{N}\s]/gu, ' ').replace(/\s+/g, ' ').trim();
 
 function startJob(text, speculative) {
-  const job = { text, norm: normText(text), short: null, shortAt: 0, t0: performance.now(), onShort: null, speculative };
+  const job = { text, norm: normText(text), short: null, shortAt: 0, t0: performance.now(), onShort: null, speculative, lang: undefined, onLang: null };
   job.promise = translator.translate(text, {
     remember: !speculative,
     onShort: (s) => { job.short = s; job.shortAt = performance.now(); job.onShort?.(s); },
+    onLang: (l) => { job.lang = l; job.onLang?.(l); },
   });
   job.promise.catch(() => {}); // 버려진 작업의 오류는 무시
   return job;
@@ -288,73 +305,60 @@ let spec = null; // 미리 시작한 번역 작업
 
 // ---------- 내 목소리 구분 ----------
 let tap = null;                    // 마이크 소리 최근 30초 보관
-// Deepgram 화자 번호별로 목소리 특징값을 누적 (한 마디보다 여러 마디를 모아야 정확함)
-const speakerVotes = new Map();    // 화자 번호 -> { sum: 누적 특징값, n: 발화 수 }
+let judge = null;                  // 내 목소리 / 상대방 판단 (speaker.js)
+const cardVoice = new Map();       // 카드 번호 -> { e: 목소리 특징값, res: 판단 결과, text }
 
 function voiceActive() {
-  return !!(tap && S.voiceFilter && voice.getProfile() && voice.isLoaded() && stt);
+  return !!(tap && judge && S.voiceFilter && voice.isLoaded() && stt);
 }
 
-// 판정 규칙 (실제 남성 화자 녹음 시험 결과 기준)
-// - 한 마디: 나 0.54~0.65, 가장 비슷한 다른 남성 최대 0.50
-// - 같은 화자 2마디 이상 누적: 나 0.60~0.69, 다른 남성 최대 0.44
-// 1) 같은 화자 번호로 2마디 이상 모였으면 누적 점수로 판단하고, 이번 한 마디가 크게 다르지 않은지만 확인
-// 2) 아직 모이지 않았으면 한 마디 점수로 판단 (짧은 말은 더 엄격하게)
-// 애매하면 번역 (상대방 말을 놓치지 않는 쪽)
-async function checkMine(segm) {
-  if (!voiceActive()) return { isMe: false };
-  const prof = voice.getProfile();
-  const thr = +S.voiceThr;
+// 이 말의 목소리 특징값 (긴 말은 앞, 뒤 절반도 따로 계산해서 두 사람이 섞였는지 확인)
+async function segmentVoice(segm) {
   const off = (stt.recStart - tap.startWall) / 1000;
   const dur = segm.start != null && segm.end != null ? segm.end - segm.start : 0;
-  if (dur < 0.3) return { isMe: false };
+  if (dur < 0.3) return null;
   const pcm = tap.slice(segm.start + off - 0.1, segm.end + off + 0.2);
-  if (!pcm) return { isMe: false };
-  let e;
-  try {
-    const v = voice.voicedOnly(pcm);
-    e = await voice.embed(v.length >= voice.SR * 0.6 ? v : pcm);
-  } catch { return { isMe: false }; }
-  if (!e) return { isMe: false };
-  const sim = voice.cosine(e, prof.emb);
-
-  let cum = null;
-  const spk = segm.speaker;
-  if (spk != null) {
-    const c = speakerVotes.get(spk) || { sum: new Float32Array(e.length), n: 0 };
-    if (dur >= 1) { // 1초 이상인 말만 누적 (짧은 말은 특징값이 흔들림)
-      const w = Math.min(dur, 4);
-      for (let i = 0; i < e.length; i++) c.sum[i] += e[i] * w;
-      c.n += 1;
-      speakerVotes.set(spk, c);
-    }
-    if (c.n >= 2) {
-      const norm = Math.hypot(...c.sum) || 1;
-      cum = voice.cosine(Array.from(c.sum, (x) => x / norm), prof.emb);
-    }
+  if (!pcm) return null;
+  const pick = (x) => { const v = voice.voicedOnly(x); return v.length >= voice.SR * 0.6 ? v : x; };
+  const e = await voice.embed(pick(pcm));
+  if (!e) return null;
+  const parts = [];
+  if (dur >= 3) {
+    const half = Math.floor(pcm.length / 2);
+    for (const p of [pcm.subarray(0, half), pcm.subarray(half)]) { const pe = await voice.embed(pick(p)); if (pe) parts.push(pe); }
   }
+  return { e, parts, dur };
+}
 
-  let isMe;
-  if (cum !== null) {
-    // 누적상 나: 이번 마디가 아주 다르지 않으면 나 / 누적상 남: 이번 마디가 아주 높을 때만 나
-    isMe = cum >= thr ? sim >= thr - (dur < 1 ? 0.3 : 0.25) : sim >= thr + 0.1;
-  } else {
-    isMe = sim >= thr + (dur < 1.5 ? 0.05 : 0);
-  }
-  return { isMe, sim, cum };
+// 판단 순서
+// 1) 목소리: 내 목소리 점수와 상대방 그룹 점수를 비교 (speaker.js)
+// 2) 언어 (번역 결과와 함께 도착): 한국어는 항상 내 쪽 / 인도네시아어 모드에서 영어는 목소리도 나에 가까우면 내 쪽
+// 애매하면 번역 (상대방 말을 놓치지 않는 쪽)
+async function checkMine(segm, id) {
+  if (!voiceActive()) return { isMe: false };
+  let v;
+  try { v = await segmentVoice(segm); } catch { v = null; }
+  if (!v) return { isMe: false };
+  const res = judge.judge(v.e, v.dur, v.parts);
+  judge.learnAuto(v.e, res);
+  cardVoice.set(id, { e: v.e, res, text: segm.text });
+  return { ...res, dur: v.dur };
 }
 
 function showMine(card, m) {
   card.classList.add('mine');
   card.classList.remove('pending');
-  card.querySelector('.ko').textContent = '(내 목소리, 번역 안 함)';
+  card.querySelector('.ko').textContent = m.why === 'language' ? `(내 말: ${m.lang === 'ko' ? '한국어' : '영어'}, 번역 안 함)` : '(내 목소리, 번역 안 함)';
   card.querySelector('.short').textContent = '';
   const n = card.querySelector('.note'); n.hidden = true;
   addTag(card, voiceTag(m));
+  setCardButton(card);
 }
 
 function voiceTag(m) {
-  return `목소리 ${m.sim.toFixed(2)}${m.cum != null ? ` (누적 ${m.cum.toFixed(2)})` : ''}`;
+  const why = { absolute: '', relative: '', mixed: ' 섞임', button: ' 수정', language: ' 언어' }[m.why] ?? '';
+  if (m.sMe == null) return `판단${why}`;
+  return `나 ${m.sMe.toFixed(2)}${m.sOther != null ? ` / 상대 ${m.sOther.toFixed(2)}` : ''}${why}`;
 }
 
 function addTag(card, text) {
@@ -386,6 +390,46 @@ function takeJob(text) {
   return startJob(text, false);
 }
 
+// 언어로 내 말 판단
+// - 한국어: 어느 모드든 내 쪽 (번역할 필요 없음)
+// - 인도네시아어 모드에서 영어: 목소리도 나에 어느 정도 가까울 때만 내 쪽
+//   (인도네시아 상대가 나에게 영어로 말하는 경우를 놓치지 않기 위해)
+function langIsMine(lang, v) {
+  if (!lang) return false;
+  if (lang === 'ko') return true;
+  if (S.lang === 'id' && lang === 'en') return v.sMe != null && v.sMe >= 0.3 && (v.sOther == null || v.sMe >= v.sOther);
+  return false;
+}
+
+// ---------- 회의 기록 (기준값 조정용, 이 기기에만 저장) ----------
+const LOG_KEY = 'live-interpreter-log';
+let meetingLog = [];
+function logEvent(rec) {
+  meetingLog.push(rec);
+  if (meetingLog.length > 500) meetingLog.shift();
+}
+function saveLog() {
+  if (!meetingLog.length) return;
+  try {
+    localStorage.setItem(LOG_KEY, JSON.stringify({ saved: new Date().toISOString(), lang: S.lang, model: S.model,
+      voiceThr: S.voiceThr, enrolled: !!voice.getProfile(), learned: voice.getProfile()?.learned?.length || 0, items: meetingLog }));
+  } catch {}
+}
+function exportLog() {
+  saveLog();
+  let data = null;
+  try { data = localStorage.getItem(LOG_KEY); } catch {}
+  if (!data) { toast('저장된 회의 기록이 없습니다.'); return; }
+  const d = new Date();
+  const p = (x) => String(x).padStart(2, '0');
+  const a = document.createElement('a');
+  a.href = URL.createObjectURL(new Blob([data], { type: 'application/json' }));
+  a.download = `interpreter_log_${d.getFullYear()}${p(d.getMonth() + 1)}${p(d.getDate())}_${p(d.getHours())}${p(d.getMinutes())}.json`;
+  document.body.append(a);
+  a.click();
+  a.remove();
+}
+
 // ---------- 덩어리 처리 ----------
 async function onSegment(segm) {
   if (segm.kind === 'filler') return;
@@ -393,19 +437,32 @@ async function onSegment(segm) {
   const card = newCard(segm, id);
   queueSpeech(id);
 
-  // 내 목소리인지 먼저 확인 (번역과 동시에 진행, 보통 번역보다 먼저 끝남)
-  const mineP = checkMine(segm);
+  // 내 말인지 판단: 목소리(번역과 동시에 진행) + 언어(번역 응답 맨 앞에 도착)
+  const voiceP = checkMine(segm, id);
+  let resolveLang;
+  const langP = new Promise((r) => { resolveLang = r; });
+  const mineP = Promise.all([voiceP, langP]).then(([v, lang]) => {
+    if (v.isMe) return v;
+    if (langIsMine(lang, v)) return { ...v, isMe: true, why: 'language', lang };
+    return v;
+  });
   let mine = null;
+  const segLog = { id, at: new Date().toISOString().slice(11, 19), text: segm.text.slice(0, 120), reason: segm.reason,
+    dur: segm.start != null && segm.end != null ? +(segm.end - segm.start).toFixed(2) : null };
   mineP.then((m) => {
-    if (!m.isMe) { if (m.sim != null) addTag(card, voiceTag(m)); return; }
+    Object.assign(segLog, { me: m.isMe, sMe: m.sMe != null ? +m.sMe.toFixed(3) : null,
+      sOther: m.sOther != null ? +m.sOther.toFixed(3) : null, why: m.why || null, lang: m.lang || null });
+    logEvent(segLog);
+    if (!m.isMe) { if (m.sMe != null) addTag(card, voiceTag(m)); return; }
     mine = m;
     showMine(card, m);
     markReady(id, '');
   });
-  // 읽기/표시는 목소리 판정이 끝난 뒤에만
+  // 읽기/표시는 판정이 끝난 뒤에만
   const say = (text) => mineP.then((m) => { if (!m.isMe) markReady(id, text); });
 
   if (segm.kind === 'ack') {
+    resolveLang(null);
     const ko = ackKorean(segm.text, PROFILES[S.lang]);
     card.classList.add('ack');
     fillCard(card, { full: ko });
@@ -414,6 +471,7 @@ async function onSegment(segm) {
   }
 
   if (!translator) {
+    resolveLang(null);
     const why = translatorBlocked ? `(번역 중지: ${translatorBlocked})` : '(Anthropic 키가 없어 번역하지 않음)';
     fillCard(card, { full: why, short: '' });
     markReady(id, '');
@@ -423,6 +481,8 @@ async function onSegment(segm) {
   try {
     const t0 = performance.now();
     const job = takeJob(segm.text);
+    if (job.lang !== undefined) resolveLang(job.lang); else job.onLang = resolveLang;
+    job.promise.then((r) => resolveLang(r.lang ?? null), () => resolveLang(null));
     let shortAt = 0;
     const onShort = (s) => {
       shortAt = performance.now();
@@ -440,13 +500,15 @@ async function onSegment(segm) {
     addClaudeUsage(S.model, r.usage);
     if (job.speculative) card.dataset.early = '1';
     await mineP;
-    if (mine) return; // 내 목소리: 번역 결과는 표시하지 않음
+    segLog.shortSec = shortAt ? +((shortAt - t0) / 1000).toFixed(2) : null;
+    if (mine) return; // 내 말: 번역 결과는 표시하지 않음
     if (r.skip) { card.remove(); markReady(id, ''); return; }
     fillCard(card, r);
     say(r.noSpeech ? '' : (S.tts === 'full' ? (r.full || r.short) : (r.short || r.full)));
     const sec = (t) => ((t - t0) / 1000).toFixed(1);
     addTag(card, `요약 ${shortAt ? Math.max(0, (shortAt - t0) / 1000).toFixed(1) : '-'}초 / 전체 ${sec(performance.now())}초${job.speculative ? ' (미리 번역)' : ''}`);
   } catch (e) {
+    resolveLang(null);
     card.classList.remove('pending');
     card.classList.add('err');
     card.querySelector('.ko').textContent = e.message;
@@ -459,12 +521,6 @@ async function onSegment(segm) {
 // ---------- STT 이벤트 ----------
 function handleResult({ words, transcript, isFinal, speechFinal }) {
   const now = Date.now();
-  if (calibrating) {
-    if (isFinal && words.length >= 3 && words[0].speaker !== null) {
-      markMe(words[0].speaker);
-    }
-    return;
-  }
   const others = words.filter((w) => !seg.isMe(w.speaker));
   meSpeaking = words.length > 0 && others.length === 0;
   interim = isFinal ? '' : others.map((w) => w.text).join(' ');
@@ -670,22 +726,16 @@ async function start() {
   showMic(mediaStream);
 
   // 내 목소리 구분: 등록되어 있으면 소리 보관을 시작하고 모델을 준비 (준비 전까지는 모두 번역)
-  speakerVotes.clear();
-  if (S.source === 'mic' && S.voiceFilter && voice.getProfile()) {
+  cardVoice.clear();
+  meetingLog = [];
+  judge = null;
+  const prof = voice.getProfile();
+  if (S.source === 'mic' && S.voiceFilter && prof) {
     try { tap = new voice.VoiceTap(mediaStream); } catch { tap = null; }
+    judge = new SpeakerJudge(voice.meEmbeddings(prof), { thr: +S.voiceThr });
     voice.loadModel()
       .then(() => { if (running) $('micInfo').textContent += ' / 내 목소리 제외 켜짐'; })
       .catch((e) => alertUser('device', 'other', '내 목소리 구분 모델을 불러오지 못해 모든 목소리를 번역합니다: ' + e.message, { level: 'warn', voice: false }));
-  }
-
-  calibrating = S.source === 'mic' && S.diarize && S.autoCalib;
-  if (calibrating) {
-    showBanner('내 목소리 등록: 지금 바로 본인이 한 문장 말씀해 주세요 (15초 안). 상대가 먼저 말하면 등록하지 마세요. <button class="btn" id="skipCalib">건너뛰기</button>');
-    $('skipCalib').onclick = () => { calibrating = false; showBanner(''); };
-    clearTimeout(calibTimer);
-    calibTimer = setTimeout(() => {
-      if (calibrating) { calibrating = false; showBanner(''); toast('내 목소리 등록을 건너뛰었습니다 (15초 경과). 카드의 "이건 내 목소리"로 나중에 등록할 수 있습니다.', 4000); }
-    }, 15000);
   }
 
   stt = new DeepgramStream({
@@ -718,12 +768,11 @@ function stop() {
   flushUsage();
   mediaStream?.getTracks().forEach((t) => t.stop()); mediaStream = null;
   tap?.close(); tap = null;
+  saveLog();
   stopMeter();
   stopDemo?.(); stopDemo = null;
   try { wakeLock?.release(); } catch {}
   wakeLock = null;
-  calibrating = false;
-  clearTimeout(calibTimer);
   showBanner('');
   interim = '';
   renderLive();
@@ -752,7 +801,7 @@ async function startDemo() {
 
 // ---------- 설정 화면 ----------
 const FIELDS = ['deepgramKey', 'anthropicKey', 'dgExpires', 'anExpires', 'voiceThr', 'model', 'source', 'micId', 'endpointingMs', 'graceMs', 'maxWords', 'ttsRate', 'extraGlossary'];
-const CHECKS = ['diarize', 'autoCalib', 'speakAcks', 'showReason', 'voiceFilter'];
+const CHECKS = ['diarize', 'speakAcks', 'showReason', 'voiceFilter'];
 
 async function fillMicList() {
   const sel = $('micId');
@@ -878,6 +927,7 @@ $('enrollBtn').onclick = runEnroll;
 $('voiceTestBtn').onclick = runVoiceTest;
 $('voiceDelBtn').onclick = () => { voice.clearProfile(); renderVoice(); toast('등록한 내 목소리를 삭제했습니다.'); };
 $('enrollClose').onclick = () => $('enrollDlg').close();
+$('logBtn').onclick = exportLog;
 
 function renderUsage() {
   const u = usageSummary();

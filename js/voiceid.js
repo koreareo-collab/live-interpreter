@@ -207,9 +207,36 @@ export async function enroll(samples) {
   // 품질 점검: 구간별 특징값이 평균과 얼마나 비슷한지
   const sims = embs.map((e) => cosine(e, avg));
   const quality = sims.reduce((a, b) => a + b, 0) / sims.length;
-  const profile = { emb: avg, quality, windows: embs.length, date: new Date().toISOString().slice(0, 10), model: 'campplus-en-v1' };
+  const old = getProfile();
+  const profile = {
+    emb: avg, quality, windows: embs.length, date: new Date().toISOString().slice(0, 10), model: 'campplus-en-v1',
+    embs: embs.map((e) => e.map((x) => +x.toFixed(4))),          // 구간별 특징값 (가장 비슷한 것과 비교하는 데 사용)
+    learned: old?.model === 'campplus-en-v1' ? (old.learned || []) : [], // 바로잡기 버튼으로 배운 회의 중 내 목소리
+  };
   saveProfile(profile);
   return profile;
+}
+
+// 판단에 쓸 내 목소리 특징값 목록: 등록 구간들 + 회의 중 배운 것
+export function meEmbeddings(p) {
+  const base = p.embs && p.embs.length ? p.embs : [p.emb];
+  return base.concat(p.learned || []);
+}
+
+// 바로잡기 "이건 내 목소리": 회의 조건의 내 목소리를 기억 (최근 30개)
+export function addLearned(e) {
+  const p = getProfile();
+  if (!p) return;
+  p.learned = (p.learned || []).concat([Array.from(e, (x) => +x.toFixed(4))]).slice(-30);
+  saveProfile(p);
+}
+
+// 바로잡기 "이건 상대방": 잘못 배운 내 목소리를 지움
+export function removeLearnedLike(e) {
+  const p = getProfile();
+  if (!p?.learned?.length) return;
+  p.learned = p.learned.filter((m) => cosine(normalize(m), normalize(Array.from(e))) < 0.9);
+  saveProfile(p);
 }
 
 // ---------- 마이크 소리를 계속 저장 (최근 30초) ----------

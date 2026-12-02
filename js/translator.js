@@ -22,8 +22,9 @@ Do this:
 2. Translate into natural Korean business language.
 
 Reply with JSON only, no other text:
-{"skip": false, "short": "<Korean, very short phrase for an earphone, max ~20 characters, the key point only, keep numbers>", "full": "<Korean, complete translation of this segment>", "note": "<Korean, only if needed: uncertain numbers/dates/names, or the real intent when the wording is unclear. Otherwise empty>", "src": "<repaired source text>"}
-Write the keys in exactly this order ("short" first, it is read aloud as soon as it is complete).
+{"skip": false, "lang": "<main language of the segment as spoken: id, en, ko, zh or other>", "short":"<Korean, very short phrase for an earphone, max ~20 characters, the key point only, keep numbers>", "full": "<Korean, complete translation of this segment>", "note": "<Korean, only if needed: uncertain numbers/dates/names, or the real intent when the wording is unclear. Otherwise empty>", "src": "<repaired source text>"}
+Write the keys in exactly this order ("lang" then "short", "short" is read aloud as soon as it is complete).
+For "lang", judge the language the person actually spoke. Indonesian with English garment terms mixed in is still "id". If speech-to-text produced garbled words because the person spoke a different language than expected, give that real language.
 
 Rules:
 - If the segment continues the previous one, translate only the new part, but make it read naturally.
@@ -51,7 +52,7 @@ export class Translator {
 
   // onShort: "short"(이어폰 요약)가 완성되는 순간 호출 (스트리밍으로 전체 응답을 기다리지 않음)
   // remember: false 이면 문맥 기록에 남기지 않음 (미리 시작한 번역이 버려질 수 있을 때)
-  async translate(text, { onShort, remember = true } = {}) {
+  async translate(text, { onShort, onLang, remember = true } = {}) {
     const ctx = this.history.slice(-6).map((h) => `- ${h.src}  =>  ${h.ko}`).join('\n') || '(none)';
     const params = {
       model: this.model,
@@ -74,8 +75,13 @@ export class Translator {
           ? this.client.beta.messages.stream({ ...params, betas: ['server-side-fallback-2026-07-01'], fallbacks: 'default' })
           : this.client.messages.stream(params);
         let acc = '';
+        let langSent = false;
         stream.on('text', (delta) => {
           acc += delta;
+          if (!langSent && onLang) {
+            const lm = acc.match(/"lang"\s*:\s*"([a-zA-Z-]+)"/);
+            if (lm) { langSent = true; onLang(lm[1].toLowerCase()); }
+          }
           if (shortSent || !onShort) return;
           const m = acc.match(/"short"\s*:\s*"((?:[^"\\]|\\.)*)"/);
           if (!m) return;
