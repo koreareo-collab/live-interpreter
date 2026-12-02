@@ -177,7 +177,9 @@ async function start() {
     $('mR').style.width = Math.min(100, Math.sqrt(R.reduce((s, x) => s + x * x, 0) / R.length) * 800) + '%';
     if (a.rms < 0.004) return; // 조용한 구간 제외
     total++; if (a.identical) sameCount++;
+    const prevSame = info.same;
     info.same = total > 5 ? sameCount / total > 0.8 : null;
+    if (info.same !== prevSame) render();
     $('same').textContent = info.same === null ? '확인 중' : info.same ? '예 (같은 소리)' : '아니오 (서로 다름)';
     live.push(a); if (live.length > 6) live.shift();
     const lag = live.reduce((s, x) => s + x.lagMs, 0) / live.length;
