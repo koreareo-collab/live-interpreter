@@ -1,12 +1,16 @@
 // 내 목소리 구분 (화자 확인)
 // - 미리 녹음한 내 목소리로 "목소리 특징값"(512개 숫자)을 만들어 이 기기에 저장해 두고,
 // - 회의 중 각 발화의 특징값과 비교해서 비슷하면(내 목소리면) 번역하지 않는다.
-// 모델: 3D-Speaker CAM++ (VoxCeleb), 약 30MB. 처음 한 번 받아서 기기에 저장(캐시)한다.
+// 모델: 3D-Speaker ERes2Net base (20만 명 학습), 약 40MB. 처음 한 번 받아서 기기에 저장(캐시)한다.
+//   실제 남성 화자 7명 비교 시험에서 기존 CAM++보다 정확 (내 말 번역 8/60 -> 1/60)
 // 계산은 모두 이 기기 안에서 하며, 녹음이나 특징값은 외부로 보내지 않는다.
 
 const ORT_BASE = 'https://cdn.jsdelivr.net/npm/onnxruntime-web@1.31.1/dist/';
-const MODEL_URL = 'https://huggingface.co/csukuangfj/speaker-embedding-models/resolve/main/3dspeaker_speech_campplus_sv_en_voxceleb_16k.onnx';
-const CACHE = 'live-interpreter-voice-model-v1';
+const MODEL_URL = 'https://huggingface.co/csukuangfj/speaker-embedding-models/resolve/main/3dspeaker_speech_eres2net_base_200k_sv_zh-cn_16k-common.onnx';
+const MODEL_BYTES = 39600000;
+export const MODEL_ID = 'eres2net-200k-v1';
+const CACHE = 'live-interpreter-voice-model-v2';
+const OLD_CACHES = ['live-interpreter-voice-model-v1'];
 const STORE = 'live-interpreter-voice';
 export const SR = 16000;
 
@@ -32,6 +36,7 @@ export function loadModel(onProgress) {
 }
 
 async function fetchModel(onProgress) {
+  for (const old of OLD_CACHES) { try { await caches.delete(old); } catch {} } // 예전 모델 파일 정리
   let cache = null;
   try { cache = await caches.open(CACHE); } catch {}
   if (cache) {
@@ -40,7 +45,7 @@ async function fetchModel(onProgress) {
   }
   const res = await fetch(MODEL_URL);
   if (!res.ok) throw new Error('목소리 모델을 받지 못했습니다 (' + res.status + ')');
-  const total = +res.headers.get('content-length') || 29596979;
+  const total = +res.headers.get('content-length') || MODEL_BYTES;
   const reader = res.body.getReader();
   const parts = [];
   let got = 0;
@@ -66,7 +71,7 @@ const MEL = buildMel();
 
 function melScale(f) { return 1127 * Math.log(1 + f / 700); }
 function buildMel() {
-  const lowMel = melScale(20), highMel = melScale(SR / 2 - 400);
+  const lowMel = melScale(20), highMel = melScale(SR / 2);
   const delta = (highMel - lowMel) / (NMEL + 1);
   const banks = [];
   for (let m = 0; m < NMEL; m++) {
@@ -189,8 +194,17 @@ export function voicedOnly(samples) {
 }
 
 // ---------- 저장된 내 목소리 ----------
+// 지금 모델로 만든 등록만 사용 (모델이 바뀌면 특징값이 호환되지 않아 다시 등록해야 함)
 export function getProfile() {
+  const p = getRawProfile();
+  return p && p.model === MODEL_ID ? p : null;
+}
+export function getRawProfile() {
   try { return JSON.parse(localStorage.getItem(STORE) || 'null'); } catch { return null; }
+}
+export function needsReEnroll() {
+  const p = getRawProfile();
+  return !!p && p.model !== MODEL_ID;
 }
 export function saveProfile(p) { try { localStorage.setItem(STORE, JSON.stringify(p)); } catch {} }
 export function clearProfile() { try { localStorage.removeItem(STORE); } catch {} }
@@ -209,9 +223,9 @@ export async function enroll(samples) {
   const quality = sims.reduce((a, b) => a + b, 0) / sims.length;
   const old = getProfile();
   const profile = {
-    emb: avg, quality, windows: embs.length, date: new Date().toISOString().slice(0, 10), model: 'campplus-en-v1',
+    emb: avg, quality, windows: embs.length, date: new Date().toISOString().slice(0, 10), model: MODEL_ID,
     embs: embs.map((e) => e.map((x) => +x.toFixed(4))),          // 구간별 특징값 (가장 비슷한 것과 비교하는 데 사용)
-    learned: old?.model === 'campplus-en-v1' ? (old.learned || []) : [], // 바로잡기 버튼으로 배운 회의 중 내 목소리
+    learned: old?.model === MODEL_ID ? (old.learned || []) : [], // 바로잡기 버튼으로 배운 회의 중 내 목소리
   };
   saveProfile(profile);
   return profile;

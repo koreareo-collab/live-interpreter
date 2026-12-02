@@ -312,22 +312,25 @@ function voiceActive() {
   return !!(tap && judge && S.voiceFilter && voice.isLoaded() && stt);
 }
 
-// 이 말의 목소리 특징값 (긴 말은 앞, 뒤 절반도 따로 계산해서 두 사람이 섞였는지 확인)
+// 이 말의 목소리 특징값
 async function segmentVoice(segm) {
   const off = (stt.recStart - tap.startWall) / 1000;
   const dur = segm.start != null && segm.end != null ? segm.end - segm.start : 0;
   if (dur < 0.3) return null;
   const pcm = tap.slice(segm.start + off - 0.1, segm.end + off + 0.2);
   if (!pcm) return null;
-  const pick = (x) => { const v = voice.voicedOnly(x); return v.length >= voice.SR * 0.6 ? v : x; };
-  const e = await voice.embed(pick(pcm));
+  const e = await voice.embed(pickVoiced(pcm));
   if (!e) return null;
-  const parts = [];
-  if (dur >= 3) {
-    const half = Math.floor(pcm.length / 2);
-    for (const p of [pcm.subarray(0, half), pcm.subarray(half)]) { const pe = await voice.embed(pick(p)); if (pe) parts.push(pe); }
-  }
-  return { e, parts, dur };
+  return { e, pcm, dur };
+}
+const pickVoiced = (x) => { const v = voice.voicedOnly(x); return v.length >= voice.SR * 0.6 ? v : x; };
+
+// 긴 말(3초 이상)을 앞, 뒤로 나눈 특징값: 두 사람이 섞였는지 확인용 (내 목소리로 보일 때만 계산)
+async function halves(pcm) {
+  const half = Math.floor(pcm.length / 2);
+  const out = [];
+  for (const p of [pcm.subarray(0, half), pcm.subarray(half)]) { const pe = await voice.embed(pickVoiced(p)); if (pe) out.push(pe); }
+  return out;
 }
 
 // 판단 순서
@@ -339,7 +342,10 @@ async function checkMine(segm, id) {
   let v;
   try { v = await segmentVoice(segm); } catch { v = null; }
   if (!v) return { isMe: false };
-  const res = judge.judge(v.e, v.dur, v.parts);
+  let res = judge.judge(v.e, v.dur);
+  if (res.isMe && v.dur >= 3) {
+    try { res = judge.judge(v.e, v.dur, await halves(v.pcm)); } catch {}
+  }
   judge.learnAuto(v.e, res);
   cardVoice.set(id, { e: v.e, res, text: segm.text });
   return { ...res, dur: v.dur };
@@ -834,7 +840,9 @@ function renderVoice() {
   const p = voice.getProfile();
   $('voiceStatus').textContent = p
     ? `등록됨 (${p.date}). 녹음 품질 ${(p.quality * 100).toFixed(0)}점${p.quality < 0.6 ? ' - 낮음, 조용한 곳에서 다시 등록 권장' : ''}`
-    : '등록 안 됨. 등록하면 회의 중 내 목소리는 번역하지 않고 상대방 목소리만 번역합니다.';
+    : voice.needsReEnroll()
+      ? '다시 등록 필요: 더 정확한 목소리 모델로 바뀌었습니다. "녹음해서 등록"을 한 번 더 해 주세요 (40초).'
+      : '등록 안 됨. 등록하면 회의 중 내 목소리는 번역하지 않고 상대방 목소리만 번역합니다.';
   $('voiceTestBtn').disabled = !p;
   $('voiceDelBtn').disabled = !p;
 }
@@ -989,6 +997,9 @@ $('startBtn').onclick = () => (running ? stop() : start());
 renderToggles();
 setStatus('idle');
 checkExpiry();
+if (voice.needsReEnroll()) {
+  alertUser('device', 'other', '목소리 구분이 더 정확한 모델로 바뀌었습니다. 설정 > 내 목소리 등록 > "녹음해서 등록"을 한 번 더 해 주세요 (와이파이에서, 40초). 다시 등록하기 전까지는 모든 목소리를 번역합니다.', { level: 'warn', voice: false });
+}
 
 // 홈 화면 앱 설치 지원
 if ('serviceWorker' in navigator) {
